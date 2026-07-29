@@ -25,7 +25,9 @@ import { Bloom } from "../spells/bloom.js";
 import { Crystallize } from "../spells/crystallize.js";
 import { Vortex } from "../spells/vortex.js";
 import { lerpSnapshot } from "./interp.js";
-import { paletteForPeer } from "./palette.js";
+import { paletteIndexForPeer } from "./palette.js";
+import { paletteForIndex } from "../character/palette.js";
+import { CHARACTER_VARIANTS } from "../character/variants.js";
 
 /** Seconds of deliberate render delay, so there is always a snapshot on each side to interpolate between. */
 const INTERP_DELAY = 0.10;
@@ -101,10 +103,10 @@ function makeFakeRig(controller) {
 const NULL_DEFORM = { brush() {} };
 
 class RemotePlayer {
-    constructor(scene, terrain, sky, shadows, depthPass, spray, pools, palette, castsShadows) {
+    constructor(scene, terrain, sky, shadows, depthPass, spray, pools, variant, palette, castsShadows) {
         this.controller = makeShadowController();
         this.character = new Character(scene, terrain, sky, shadows, this.controller, {
-            palette, castsShadows,
+            variant, palette, castsShadows,
         });
         // Depth prepass feeds TAA reprojection, DOF, light shafts and SSR —
         // registered unconditionally (not capped like shadow casting; it's
@@ -245,14 +247,25 @@ export class RemotePlayerManager {
         this.maxShadowCasters = maxShadowCasters || 4;
         /** @type {Map<string, RemotePlayer>} */
         this.players = new Map();
+        /**
+         * Last known `{variant, paletteIndex}` per peer, kept *separately*
+         * from `players` and never cleared on despawn/timeout — see
+         * `_ensureSpawned` below for why a live instance and its profile
+         * have different lifetimes.
+         * @type {Map<string, {variant: number, paletteIndex: number}>}
+         */
+        this.profileCache = new Map();
     }
 
-    spawn(peerId, palette) {
+    /** @param {{variant: number, paletteIndex: number}} profile */
+    spawn(peerId, profile) {
         if (this.players.has(peerId)) return;
+        const variant = CHARACTER_VARIANTS[profile.variant] || CHARACTER_VARIANTS[0];
+        const palette = paletteForIndex(profile.paletteIndex);
         const castsShadows = this.players.size < this.maxShadowCasters;
         const rp = new RemotePlayer(
             this.scene, this.terrain, this.sky, this.shadows, this.depthPass, this.spray,
-            this.pools, palette, castsShadows
+            this.pools, variant, palette, castsShadows
         );
         this.players.set(peerId, rp);
     }
@@ -262,19 +275,44 @@ export class RemotePlayerManager {
         if (!rp) return;
         rp.dispose();
         this.players.delete(peerId);
+        // `profileCache` is deliberately left alone — see `_ensureSpawned`.
+    }
+
+    /**
+     * Record (or update) a peer's chosen look, arriving over the reliable
+     * `PROFILE` event. Variant affects mesh construction, so unlike a plain
+     * colour tint it can't be applied to an already-built `Character` —
+     * spawning is gated on this rather than on the first motion packet.
+     * @param {string} peerId
+     * @param {{variant: number, paletteIndex: number}} profile
+     */
+    setProfile(peerId, profile) {
+        this.profileCache.set(peerId, profile);
+        if (!this.players.has(peerId)) this.spawn(peerId, profile);
     }
 
     /**
      * A peer id this manager has never spawned (or has since despawned via
-     * `TIMEOUT`) is treated as a fresh join, not dropped — see the
-     * `applyMotion`/`applySpell` note in the Interfaces section above for
-     * why this matters: it's the self-healing half of a backgrounded tab's
-     * motion sends stalling out and this manager reaping them after
-     * `TIMEOUT` seconds of silence. `paletteForPeer` is a pure function of
-     * `peerId`, so the returning player gets the exact same tint back.
+     * `TIMEOUT`) is treated as a fresh join, not dropped — this is the
+     * self-healing half of a backgrounded tab's motion sends stalling out
+     * and this manager reaping them after `TIMEOUT` seconds of silence.
+     *
+     * The normal case (`PROFILE` already arrived, cached above) respawns
+     * with the exact look the peer picked, no new handshake needed. The
+     * fallback case (no `PROFILE` ever received — a motion/spell packet won
+     * the race, or the profile message was lost) makes one up from a hash of
+     * `peerId` and *keeps it*, so a peer stuck in that fallback still reads
+     * as one consistent person for the rest of the session rather than
+     * re-rolling every time they time out and come back.
      */
     _ensureSpawned(peerId) {
-        if (!this.players.has(peerId)) this.spawn(peerId, paletteForPeer(peerId));
+        if (this.players.has(peerId)) return;
+        let profile = this.profileCache.get(peerId);
+        if (!profile) {
+            profile = { variant: 0, paletteIndex: paletteIndexForPeer(peerId) };
+            this.profileCache.set(peerId, profile);
+        }
+        this.spawn(peerId, profile);
     }
 
     applyMotion(peerId, snapshot) {

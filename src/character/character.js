@@ -23,6 +23,7 @@ import { Vector2, Vector3, Vector4, Color3 } from "@babylonjs/core/Maths/math";
 import { Figure, BONE_COUNT } from "./figure.js";
 import { makePanels, ClothSolver } from "./cloth.js";
 import { buildBody, buildFur, buildClothMesh } from "./build.js";
+import { CHARACTER_VARIANTS } from "./variants.js";
 import { S } from "../core/settings.js";
 import { whenReady, bindMatrixArray } from "../core/gpuUtil.js";
 import { CASCADE_COUNT } from "../render/shadows.js";
@@ -108,9 +109,10 @@ export class Character {
         this.controller = controller;
         const opts = options || {};
         this._castsShadows = opts.castsShadows !== false;
+        this.variant = opts.variant || CHARACTER_VARIANTS[0];
 
         this.figure = new Figure(terrain);
-        this.panels = makePanels();
+        this.panels = makePanels(this.variant);
         this.solver = new ClothSolver(this.panels, terrain);
 
         // ---- transform texture -------------------------------------------
@@ -154,9 +156,9 @@ export class Character {
         }
 
         // ---- meshes and materials -----------------------------------------
-        this.bodyMesh = buildBody(scene);
+        this.bodyMesh = buildBody(scene, this.variant);
         this.clothMesh = buildClothMesh(scene, this.panels);
-        this.furMesh = buildFur(scene);
+        this.furMesh = buildFur(scene, this.variant);
 
         this.bodyMat = this._makeSurfaceMaterial("charBody", "char", "char", false);
         this.clothMat = this._makeSurfaceMaterial("charCloth", "cloth", "char", true);

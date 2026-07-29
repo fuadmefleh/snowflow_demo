@@ -15,6 +15,8 @@
  */
 
 import { PeerRoom } from "../net/peerRoom.js";
+import { CHARACTER_VARIANTS } from "../character/variants.js";
+import { CHAR_PALETTES } from "../character/palette.js";
 
 const PRIVATE_ERROR_MESSAGES = {
     "not-found": "room not found — check the code",
@@ -22,8 +24,38 @@ const PRIVATE_ERROR_MESSAGES = {
     unreachable: "multiplayer unreachable — try again",
 };
 
+/** Clamp a persisted index into range, defaulting to 0 for anything bogus. */
+function loadIndex(key, length) {
+    try {
+        const v = parseInt(localStorage.getItem(key), 10);
+        return Number.isInteger(v) && v >= 0 && v < length ? v : 0;
+    } catch {
+        return 0;
+    }
+}
+
+function saveIndex(key, value) {
+    try {
+        localStorage.setItem(key, String(value));
+    } catch {
+        // Private-browsing / storage-disabled: the pick just doesn't survive a reload.
+    }
+}
+
+/**
+ * A UI-only preview colour per palette — approximates the in-game hue
+ * rotation (see `character/palette.js`) around the robe's base hue so the
+ * swatch reads as "this palette", without pulling the actual (deliberately
+ * very dark, physically-linear) albedo values into a swatch nobody could see.
+ */
+const PALETTE_BASE_HUE = 230; // the default Indigo robe's approximate on-screen hue
+function previewColor(angleDeg) {
+    const hue = (PALETTE_BASE_HUE + angleDeg) % 360;
+    return `hsl(${hue}, 55%, 45%)`;
+}
+
 export class Lobby {
-    /** @param {{ onEnter: (room: PeerRoom) => void }} opts */
+    /** @param {{ onEnter: (room: PeerRoom, profile: {variant: number, paletteIndex: number}) => void }} opts */
     constructor(opts) {
         this.onEnter = opts.onEnter;
 
@@ -43,6 +75,39 @@ export class Lobby {
         /** The room a successful `createPrivateRoom()` produced, waiting on the "Start" click. */
         this._pendingRoom = null;
         this._busy = false;
+
+        // ------------------------------------------------------- look picker
+        // Lives on the same screen as the entry buttons, never a separate
+        // gated step — so it can't block `playPublic()`'s immediate-enter
+        // behaviour or the `?peers=N` dev flag's auto-click.
+        this._variant = loadIndex("snowflow.charVariant", CHARACTER_VARIANTS.length);
+        this._paletteIndex = loadIndex("snowflow.charPalette", CHAR_PALETTES.length);
+
+        this._variantBtns = Array.from(document.querySelectorAll(".lobby-variant-btn"));
+        for (const btn of this._variantBtns) {
+            btn.addEventListener("click", () => {
+                this._variant = parseInt(btn.dataset.variant, 10);
+                saveIndex("snowflow.charVariant", this._variant);
+                this._renderLookPicker();
+            });
+        }
+
+        this._paletteRow = document.getElementById("lobby-palette-row");
+        this._paletteBtns = CHAR_PALETTES.map((p, i) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "lobby-swatch-btn";
+            btn.title = p.name;
+            btn.style.setProperty("--swatch-color", previewColor(p.angle));
+            btn.addEventListener("click", () => {
+                this._paletteIndex = i;
+                saveIndex("snowflow.charPalette", i);
+                this._renderLookPicker();
+            });
+            this._paletteRow.appendChild(btn);
+            return btn;
+        });
+        this._renderLookPicker();
 
         this.publicBtn.addEventListener("click", () => this.playPublic());
         this.createBtn.addEventListener("click", () => this._createPrivate());
@@ -67,6 +132,15 @@ export class Lobby {
 
     hide() {
         this.root.classList.remove("show");
+    }
+
+    _renderLookPicker() {
+        for (const btn of this._variantBtns) {
+            btn.classList.toggle("active", parseInt(btn.dataset.variant, 10) === this._variant);
+        }
+        for (let i = 0; i < this._paletteBtns.length; i++) {
+            this._paletteBtns[i].classList.toggle("active", i === this._paletteIndex);
+        }
     }
 
     /**
@@ -173,6 +247,6 @@ export class Lobby {
 
     _enter(room) {
         this.hide();
-        this.onEnter(room);
+        this.onEnter(room, { variant: this._variant, paletteIndex: this._paletteIndex });
     }
 }

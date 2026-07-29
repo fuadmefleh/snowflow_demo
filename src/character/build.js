@@ -253,8 +253,14 @@ function limbRings(x0, y0, z0, x1, y1, z1, r0, r1, steps, boneA, boneB, ao, from
  * Most of this is only seen in slivers — the robe covers the torso, the mantle
  * covers the shoulders. What is genuinely on screen is the hood silhouette, the
  * boots, and the forearms, so that is where the ring counts go.
+ *
+ * @param {import("./variants.js").CHARACTER_VARIANTS[number]} [variant]
+ *   Defaults to the full cowl-and-scarf look. `hasHood` skips both the scarf
+ *   ring and the cowl mesh, leaving the head (already built unconditionally,
+ *   below) bare.
  */
-export function buildBody(scene) {
+export function buildBody(scene, variant) {
+    const hasHood = !variant || variant.hasHood;
     const B = new Builder();
 
     // ---- torso ------------------------------------------------------------
@@ -304,15 +310,18 @@ export function buildBody(scene) {
     loft(B, head, M_SKIN, [0, 0, 1], true, true);
 
     // A scarf across the lower face, as in the reference. It is what stops the
-    // shadowed skull reading as an empty hood.
-    const scarf = [
-        ring(0, 1.560, 0.010, 0.086, 0.092, 0.30, [B_HEAD, 1, 0, 0]),
-        ring(0, 1.600, 0.012, 0.094, 0.100, 0.34, [B_HEAD, 1, 0, 0]),
-        ring(0, 1.638, 0.008, 0.092, 0.098, 0.30, [B_HEAD, 1, 0, 0]),
-    ];
-    loft(B, scarf, M_TRIM, [0, 0, 1], false, false);
+    // shadowed skull reading as an empty hood — so it only makes sense paired
+    // with the hood itself; a hoodless variant shows the bare head instead.
+    if (hasHood) {
+        const scarf = [
+            ring(0, 1.560, 0.010, 0.086, 0.092, 0.30, [B_HEAD, 1, 0, 0]),
+            ring(0, 1.600, 0.012, 0.094, 0.100, 0.34, [B_HEAD, 1, 0, 0]),
+            ring(0, 1.638, 0.008, 0.092, 0.098, 0.30, [B_HEAD, 1, 0, 0]),
+        ];
+        loft(B, scarf, M_TRIM, [0, 0, 1], false, false);
 
-    buildHood(B);
+        buildHood(B);
+    }
 
     // ---- arms -------------------------------------------------------------
     for (let a = 0; a < 2; a++) {
@@ -513,8 +522,13 @@ const CUFF_SHELLS = 18;
  * bone and the cuffs ride the forearms, both of which are rigid. Binding fur to
  * a simulated surface would need the shell direction to come out of the cloth
  * solve — a second vertex program, for very little visible gain.
+ *
+ * @param {import("./variants.js").CHARACTER_VARIANTS[number]} [variant]
+ *   `hasHood` gates the hood-rim band — there is no rim to trim without a
+ *   hood. The cuffs are unconditional; every variant keeps its sleeves.
  */
-export function buildFur(scene) {
+export function buildFur(scene, variant) {
+    const hasHood = !variant || variant.hasHood;
     const B = new Builder();
     B.explicitNormals = true;
     const p = [0, 0, 0];
@@ -522,21 +536,23 @@ export function buildFur(scene) {
     // ---- hood rim ---------------------------------------------------------
     // The band's outward direction is the rim's own bisector: away from the
     // skull, tilted along the face direction so the trim frames the opening.
-    const cols = 26;
-    const bases = new Float32Array(cols * 3);
-    const outs = new Float32Array(cols * 3);
-    for (let c = 0; c < cols; c++) {
-        hoodRimPoint(c / cols, p);
-        bases[c * 3] = p[0]; bases[c * 3 + 1] = p[1]; bases[c * 3 + 2] = p[2];
-        let dx = p[0] - HEAD_C[0], dy = p[1] - HEAD_C[1], dz = p[2] - HEAD_C[2];
-        const dl = Math.hypot(dx, dy, dz) || 1;
-        dx = dx / dl + FACE_DIR[0] * 0.45;
-        dy = dy / dl + FACE_DIR[1] * 0.45;
-        dz = dz / dl + FACE_DIR[2] * 0.45;
-        const l2 = Math.hypot(dx, dy, dz) || 1;
-        outs[c * 3] = dx / l2; outs[c * 3 + 1] = dy / l2; outs[c * 3 + 2] = dz / l2;
+    if (hasHood) {
+        const cols = 26;
+        const bases = new Float32Array(cols * 3);
+        const outs = new Float32Array(cols * 3);
+        for (let c = 0; c < cols; c++) {
+            hoodRimPoint(c / cols, p);
+            bases[c * 3] = p[0]; bases[c * 3 + 1] = p[1]; bases[c * 3 + 2] = p[2];
+            let dx = p[0] - HEAD_C[0], dy = p[1] - HEAD_C[1], dz = p[2] - HEAD_C[2];
+            const dl = Math.hypot(dx, dy, dz) || 1;
+            dx = dx / dl + FACE_DIR[0] * 0.45;
+            dy = dy / dl + FACE_DIR[1] * 0.45;
+            dz = dz / dl + FACE_DIR[2] * 0.45;
+            const l2 = Math.hypot(dx, dy, dz) || 1;
+            outs[c * 3] = dx / l2; outs[c * 3 + 1] = dy / l2; outs[c * 3 + 2] = dz / l2;
+        }
+        emitFurBand(B, cols, bases, outs, 0.024, 0.048, HOOD_SHELLS, B_HOOD, 0.62);
     }
-    emitFurBand(B, cols, bases, outs, 0.024, 0.048, HOOD_SHELLS, B_HOOD, 0.62);
 
     // ---- cuffs ------------------------------------------------------------
     for (let a = 0; a < 2; a++) {

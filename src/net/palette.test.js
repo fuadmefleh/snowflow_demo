@@ -1,5 +1,26 @@
 import { describe, it, expect } from "vitest";
-import { paletteForPeer } from "./palette.js";
+import { paletteForPeer, paletteIndexForPeer } from "./palette.js";
+import { CHAR_PALETTES } from "../character/palette.js";
+
+describe("paletteIndexForPeer", () => {
+    it("is deterministic for the same peer id", () => {
+        expect(paletteIndexForPeer("peer-abc123")).toBe(paletteIndexForPeer("peer-abc123"));
+    });
+
+    it("always lands within CHAR_PALETTES", () => {
+        for (const id of ["alice", "bob", "carol", "peer-42", ""]) {
+            const idx = paletteIndexForPeer(id);
+            expect(idx).toBeGreaterThanOrEqual(0);
+            expect(idx).toBeLessThan(CHAR_PALETTES.length);
+        }
+    });
+
+    it("doesn't map every id to the same palette", () => {
+        const ids = ["alice", "bob", "carol", "dave", "erin", "frank", "grace", "heidi"];
+        const indices = new Set(ids.map(paletteIndexForPeer));
+        expect(indices.size).toBeGreaterThan(1);
+    });
+});
 
 describe("paletteForPeer", () => {
     it("is deterministic for the same peer id", () => {
@@ -13,13 +34,6 @@ describe("paletteForPeer", () => {
         const p = paletteForPeer("x");
         expect(p.albedo.length).toBe(32);
         expect(p.params.length).toBe(32);
-    });
-
-    it("shifts the hue differently for different peer ids", () => {
-        const a = paletteForPeer("alice");
-        const b = paletteForPeer("bob");
-        // Slot 0 (robe) red channel should differ between two arbitrary ids.
-        expect(a.albedo[0]).not.toBeCloseTo(b.albedo[0], 6);
     });
 
     it("keeps roughness/param channels untouched by the hue rotation", () => {

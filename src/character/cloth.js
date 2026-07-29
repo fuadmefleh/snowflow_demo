@@ -320,8 +320,17 @@ function makeSleeve(side) {
     return p;
 }
 
-export function makePanels() {
-    return [makeRobe(), makeMantle(), makeSleeve(0), makeSleeve(1)];
+/**
+ * @param {import("./variants.js").CHARACTER_VARIANTS[number]} [variant]
+ *   `hasMantle` false drops the cape panel entirely — `Character`,
+ *   `ClothSolver` and `buildClothMesh` all loop generically over whatever
+ *   panel array they're handed, so a shorter array needs no change there.
+ */
+export function makePanels(variant) {
+    const panels = [makeRobe()];
+    if (!variant || variant.hasMantle) panels.push(makeMantle());
+    panels.push(makeSleeve(0), makeSleeve(1));
+    return panels;
 }
 
 // -----------------------------------------------------------------------------
