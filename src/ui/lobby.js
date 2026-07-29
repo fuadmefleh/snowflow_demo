@@ -55,6 +55,9 @@ export class Lobby {
             this._pendingRoom = null;
             this._enter(room);
         });
+
+        /** Detected once; `!window.RTCPeerConnection` can't change over the page's lifetime. */
+        this._multiplayerAvailable = !!window.RTCPeerConnection;
     }
 
     show() {
@@ -88,11 +91,22 @@ export class Lobby {
         this._busy = false;
         this._pendingRoom?.dispose();
         this._pendingRoom = null;
-        this._setStatus("");
         this.actions.classList.remove("lobby-hidden");
         this.codeDisplay.classList.remove("show");
-        this._setButtonsEnabled(true);
         this.codeInput.value = "";
+        if (this._multiplayerAvailable) {
+            this._setStatus("");
+            this._setButtonsEnabled(true);
+        } else {
+            // Public play still works (it degrades to solo the same way it
+            // already does mid-game) — only the two paths that require a
+            // real connection are disabled.
+            this.publicBtn.disabled = false;
+            this.createBtn.disabled = true;
+            this.joinBtn.disabled = true;
+            this.codeInput.disabled = true;
+            this._setStatus("multiplayer unavailable — play public to continue solo");
+        }
     }
 
     _setButtonsEnabled(enabled) {
@@ -108,7 +122,7 @@ export class Lobby {
     }
 
     async _createPrivate() {
-        if (this._busy) return;
+        if (this._busy || !this._multiplayerAvailable) return;
         this._busy = true;
         this._setButtonsEnabled(false);
         this._setStatus("creating room…");
@@ -135,7 +149,7 @@ export class Lobby {
     }
 
     async _joinPrivate() {
-        if (this._busy) return;
+        if (this._busy || !this._multiplayerAvailable) return;
         const code = this.codeInput.value.trim();
         if (!code) {
             this._setStatus("enter a room code first", true);

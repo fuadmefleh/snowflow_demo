@@ -40,7 +40,12 @@ export async function done() {
     }, 6000);
 }
 
-/** Hide the boot screen immediately, no fade — used once, before the lobby is first shown. */
+/**
+ * Hide the boot screen — used once, before the lobby is first shown. The
+ * element still visually cross-fades (`#boot`'s own 900ms opacity
+ * transition), but `.gone` also sets `pointer-events: none` immediately, so
+ * the lobby underneath is clickable from the very first frame regardless.
+ */
 export function hide() {
     root?.classList.add("gone");
 }

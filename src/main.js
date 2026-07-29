@@ -18,7 +18,7 @@ import { S, onChange } from "./core/settings.js";
 import {
     sample, checkSpike, stats, mark, installDrawCounter, endFrameDraws,
 } from "./core/perf.js";
-import { initInput, pollInput, endFrame, input } from "./core/input.js";
+import { initInput, pollInput, endFrame, input, resetInput } from "./core/input.js";
 import { CameraRig } from "./core/camera.js";
 import { CharacterController } from "./character/controller.js";
 import { Character } from "./character/character.js";
@@ -52,6 +52,7 @@ async function enterGame(room) {
 
     /** Cleanup callbacks for everything this call registers outside its own scope-local objects. */
     const cleanups = [];
+    const mySessionGen = ++sessionGen;
 
     loading.reset();
 
@@ -70,6 +71,7 @@ async function enterGame(room) {
     } catch (err) {
         console.error(err);
         loading.fail("WebGPU device initialisation failed.");
+        room.dispose();
         return;
     }
 
@@ -130,6 +132,7 @@ async function enterGame(room) {
     const terrain = new Terrain(scene, sky, shadows);
     terrain.mesh.renderingGroupId = 1;
     await terrain.build();
+    terrain.mesh.isVisible = S.showTerrain;
     cleanups.push(onChange("showTerrain", (v) => (terrain.mesh.isVisible = v)));
     depthPass.registerCaster(terrain.mesh, terrain.makePrepassMaterial());
 
@@ -161,6 +164,7 @@ async function enterGame(room) {
 
     // The breaking wave, its bow crest and the plume it sheds.
     const wake = new SurfWake(scene, sky, shadows, character, spray, terrain);
+    wake.setEnabled(S.showWake);
     cleanups.push(onChange("showWake", (v) => wake.setEnabled(v)));
     wake.registerPrepass(depthPass);
 
@@ -245,10 +249,14 @@ async function enterGame(room) {
     // unreachable broker used to freeze boot for up to ~30s here).
     const netNote = document.getElementById("net-note");
     const showNetNote = (text) => {
+        if (mySessionGen !== sessionGen) return; // a later enterGame() has already superseded this one
         if (!netNote) return;
         netNote.textContent = text;
         netNote.classList.add("show");
-        setTimeout(() => netNote.classList.remove("show"), 4000);
+        setTimeout(() => {
+            if (mySessionGen !== sessionGen) return;
+            netNote.classList.remove("show");
+        }, 4000);
     };
     if (!window.RTCPeerConnection) {
         showNetNote("multiplayer unavailable in this browser · playing solo");
@@ -378,6 +386,7 @@ async function enterGame(room) {
 
 /** @type {{cleanups: (() => void)[], engine: any, scene: any, room: PeerRoom, remotePlayers: RemotePlayerManager, overlay: Overlay, stopRenderLoop: () => void}|null} */
 let currentSession = null;
+let sessionGen = 0;
 
 /** Tear down everything the current `enterGame()` call created. Safe to call when nothing is active. */
 function teardownCurrentSession() {
@@ -386,6 +395,7 @@ function teardownCurrentSession() {
     stopRenderLoop();
     for (const fn of cleanups) fn();
     if (document.pointerLockElement) document.exitPointerLock();
+    resetInput();
     overlay.dispose();
     remotePlayers.dispose();
     room.dispose();
@@ -411,6 +421,7 @@ const lobby = new Lobby({
         enterGame(room).catch((err) => {
             console.error(err);
             loading.fail("Startup failed — see console.");
+            room.dispose();
         });
     },
 });

@@ -38,6 +38,31 @@ let onToggleOverlay = null;
 let _initialized = false;
 
 /**
+ * Clear all held/latched input state — called when leaving a room. Without
+ * this, a key held or a digit pressed while the lobby is showing (the
+ * `window` listeners `initInput` attaches are permanent, per the
+ * idempotency guard above) survives into the next `enterGame()`'s first
+ * frame: a stray `spellPressed` would cast a spell unprompted the instant
+ * the new session's render loop starts polling it. Also clears
+ * `onToggleOverlay` so F1 in the lobby is a no-op instead of toggling a
+ * disposed session's `Overlay`.
+ */
+export function resetInput() {
+    for (const k in keys) keys[k] = false;
+    input.moveX = 0;
+    input.moveZ = 0;
+    input.moving = false;
+    input.lookX = 0;
+    input.lookY = 0;
+    input.zoomDelta = 0;
+    input.surf = false;
+    input.sprint = false;
+    input.spellPressed = 0;
+    input.spellHeld2 = false;
+    onToggleOverlay = null;
+}
+
+/**
  * Safe to call more than once (e.g. after leaving a room and entering a new
  * one) — only the first call attaches DOM listeners; every call refreshes
  * `onToggleOverlay` to point at the current session's overlay.
