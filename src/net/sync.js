@@ -6,8 +6,7 @@
  * sees a small callback surface and two methods to call once a frame.
  */
 
-import { MSG, clampBrush, clampMotion, clampSpellPayload } from "./protocol.js";
-import { paletteForPeer } from "./palette.js";
+import { MSG, clampBrush, clampMotion, clampSpellPayload, clampProfile, clampHitPayload } from "./protocol.js";
 
 /** Outbound motion rate, Hz. Unreliable channel, so the next packet always supersedes a lost one. */
 const MOTION_HZ = 18;
@@ -23,9 +22,11 @@ export class NetSync {
         this.onMotion = null;
         this.onBrush = null;
         this.onSpell = null;
+        this.onProfile = null;
+        this.onHit = null;
 
         peerRoom.onPeerJoined = (peerId) => {
-            if (this.onPeerJoined) this.onPeerJoined(peerId, paletteForPeer(peerId));
+            if (this.onPeerJoined) this.onPeerJoined(peerId);
         };
         peerRoom.onPeerLeft = (peerId) => {
             if (this.onPeerLeft) this.onPeerLeft(peerId);
@@ -43,8 +44,26 @@ export class NetSync {
                     const params = clampSpellPayload(payload.key, payload.params);
                     if (params && this.onSpell) this.onSpell(peerId, payload.key, params);
                 }
+            } else if (type === MSG.PROFILE) {
+                const profile = clampProfile(payload);
+                if (profile && this.onProfile) this.onProfile(peerId, profile);
+            } else if (type === MSG.HIT) {
+                const hit = clampHitPayload(payload);
+                if (hit && this.onHit) this.onHit(peerId, hit);
             }
         };
+    }
+
+    /**
+     * Announce the local player's chosen look. Sent whenever a new peer
+     * connects (see `onPeerJoined` above's caller in `main.js`) — broadcasting
+     * to everyone rather than addressing just the new peer is redundant for
+     * peers who already have it, but that's harmless and keeps this a single
+     * unconditional call rather than needing point-to-point send.
+     * @param {{variant: number, paletteIndex: number}} profile
+     */
+    broadcastProfile(profile) {
+        this.room.broadcastEvent(MSG.PROFILE, profile);
     }
 
     /**
@@ -63,6 +82,20 @@ export class NetSync {
     /** @param {number} key @param {object} params */
     relaySpell(key, params) {
         this.room.broadcastEvent(MSG.SPELL, { key, params });
+    }
+
+    /**
+     * Broadcast a hit the local player's own spell just detected — every peer
+     * receives it, but only the one whose `selfId` matches `targetId` ever
+     * applies it (see `main.js`'s `net.onHit`).
+     * @param {string} targetId
+     * @param {number} key
+     * @param {number} damage
+     * @param {{x:number,z:number}|null} knock
+     * @param {number} freeze
+     */
+    relayHit(targetId, key, damage, knock, freeze) {
+        this.room.broadcastEvent(MSG.HIT, { targetId, key, damage, knock, freeze });
     }
 
     /**

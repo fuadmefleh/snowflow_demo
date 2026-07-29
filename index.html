@@ -192,6 +192,66 @@
 
     #net-note.show { opacity: 1; }
 
+    /* ------------------------------------------------------------ combat hud */
+
+    #combat-hud {
+        position: fixed;
+        left: 26px;
+        top: 26px;
+        z-index: 50;
+        display: none;
+        flex-direction: column;
+        gap: 6px;
+        pointer-events: none;
+    }
+
+    #combat-hud.show { display: flex; }
+
+    .combat-hp-bar {
+        position: relative;
+        width: 148px;
+        height: 6px;
+        background: rgba(219, 230, 242, 0.14);
+        border-radius: 3px;
+        overflow: hidden;
+    }
+
+    .combat-hp-fill {
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 100%;
+        background: linear-gradient(90deg, #e8a08f, var(--accent) 70%, #eaf4ff);
+        transition: width 220ms ease;
+    }
+
+    #combat-hp-label {
+        font-size: 10px;
+        letter-spacing: 0.14em;
+        font-variant-numeric: tabular-nums;
+        color: rgba(219, 230, 242, 0.62);
+        text-shadow: 0 1px 8px rgba(0, 0, 0, 0.7);
+    }
+
+    #combat-ko-msg {
+        position: fixed;
+        left: 50%;
+        top: 42%;
+        z-index: 51;
+        transform: translate(-50%, -50%);
+        font-size: 13px;
+        font-weight: 300;
+        letter-spacing: 0.34em;
+        text-indent: 0.34em;
+        text-transform: uppercase;
+        color: var(--frost);
+        text-shadow: 0 2px 20px rgba(0, 0, 0, 0.85);
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 400ms ease;
+    }
+
+    #combat-ko-msg.show { opacity: 1; }
+
     /* ---------------------------------------------------------------- lobby */
 
     #lobby {
@@ -210,6 +270,59 @@
         position: relative;
         width: min(420px, 84vw);
         text-align: center;
+    }
+
+    .lobby-look {
+        display: flex;
+        flex-direction: column;
+        gap: 0.6em;
+        margin-top: 2.6em;
+    }
+
+    .lobby-look-row {
+        display: flex;
+        justify-content: center;
+        gap: 0.5em;
+    }
+
+    .lobby-variant-btn {
+        appearance: none;
+        border: 1px solid rgba(219, 230, 242, 0.22);
+        background: rgba(219, 230, 242, 0.04);
+        color: var(--frost-dim);
+        font-family: inherit;
+        font-size: 10px;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        padding: 0.55em 0.9em;
+        cursor: pointer;
+        transition: border-color 220ms ease, background 220ms ease, color 220ms ease;
+    }
+
+    .lobby-variant-btn:hover { border-color: var(--accent); }
+
+    .lobby-variant-btn.active {
+        border-color: var(--accent);
+        background: rgba(143, 196, 232, 0.1);
+        color: var(--frost);
+    }
+
+    .lobby-swatch-btn {
+        appearance: none;
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        border: 2px solid transparent;
+        background: var(--swatch-color);
+        cursor: pointer;
+        padding: 0;
+        transition: border-color 220ms ease, transform 220ms ease;
+    }
+
+    .lobby-swatch-btn:hover { transform: scale(1.12); }
+
+    .lobby-swatch-btn.active {
+        border-color: var(--frost);
     }
 
     .lobby-actions {
@@ -337,10 +450,24 @@
     <div id="hint">click to look &nbsp;·&nbsp; wasd to move &nbsp;·&nbsp; f1 for settings</div>
     <div id="net-note"></div>
     <div id="leave-room">‹ leave to lobby</div>
+    <div id="combat-hud">
+        <div class="combat-hp-bar"><div id="combat-hp-fill" class="combat-hp-fill"></div></div>
+        <div id="combat-hp-label"></div>
+    </div>
+    <div id="combat-ko-msg">knocked out</div>
 
     <div id="lobby">
         <div class="lobby-inner">
             <div class="wordmark">SNOWFLOW</div>
+
+            <div class="lobby-look" id="lobby-look">
+                <div class="lobby-look-row" id="lobby-variant-row">
+                    <button class="lobby-variant-btn" data-variant="0" type="button">Cowl</button>
+                    <button class="lobby-variant-btn" data-variant="1" type="button">Bare</button>
+                    <button class="lobby-variant-btn" data-variant="2" type="button">Ranger</button>
+                </div>
+                <div class="lobby-look-row" id="lobby-palette-row"></div>
+            </div>
 
             <div class="lobby-actions" id="lobby-actions">
                 <button class="lobby-btn" id="lobby-public" type="button">Play Public</button>

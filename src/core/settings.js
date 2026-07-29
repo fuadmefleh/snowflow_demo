@@ -118,6 +118,30 @@ export const S = {
     grainStrength: 0.022,
     sharpenStrength: 0.55,
 
+    // ------------------------------------------------------------ combat
+    /** Local player's max health. Restored to this on respawn. */
+    combatHpMax: 100,
+    /** Seconds a knockout disables movement/casting before respawn. */
+    combatKoDuration: 4.0,
+    /** Metres of random offset applied to the origin respawn point, so
+     *  several players respawning together don't stack. */
+    combatRespawnRadius: 3.0,
+    /** Sweep — damage and knockback speed (m/s) along the wave's travel direction. */
+    combatSweepDamage: 12,
+    combatSweepKnockback: 9,
+    /** Ribbon — continuous damage per second of contact, plus a knockback burst on release. */
+    combatRibbonDamagePerSec: 18,
+    combatRibbonKnockback: 6,
+    /** Bloom — a single high-damage hit with a strong launch. */
+    combatBloomDamage: 34,
+    combatBloomKnockback: 14,
+    /** Crystallise — a single hit that freezes instead of knocking back. */
+    combatCrystallizeDamage: 10,
+    combatFreezeDuration: 2.5,
+    /** Vortex — damage per second while caught in the column, plus a fling when it ends. */
+    combatVortexDamagePerSec: 22,
+    combatVortexFlingKnockback: 16,
+
     // --------------------------------------------------------------- systems
     showTerrain: true,
     showCharacter: true,
@@ -222,6 +246,24 @@ export const SCHEMA = [
             { k: "bloomStrength", l: "Bloom amt", t: "f", min: 0, max: 1, step: 0.005 },
             { k: "grainStrength", l: "Grain amt", t: "f", min: 0, max: 0.1, step: 0.001 },
             { k: "sharpenStrength", l: "Sharpen amt", t: "f", min: 0, max: 1, step: 0.01 },
+        ],
+    },
+    {
+        group: "Combat",
+        items: [
+            { k: "combatHpMax", l: "Max HP", t: "f", min: 20, max: 300, step: 5 },
+            { k: "combatKoDuration", l: "KO duration", t: "f", min: 1, max: 10, step: 0.5 },
+            { k: "combatRespawnRadius", l: "Respawn spread", t: "f", min: 0, max: 10, step: 0.5 },
+            { k: "combatSweepDamage", l: "Sweep dmg", t: "f", min: 0, max: 60, step: 1 },
+            { k: "combatSweepKnockback", l: "Sweep knock", t: "f", min: 0, max: 30, step: 0.5 },
+            { k: "combatRibbonDamagePerSec", l: "Ribbon dmg/s", t: "f", min: 0, max: 60, step: 1 },
+            { k: "combatRibbonKnockback", l: "Ribbon knock", t: "f", min: 0, max: 30, step: 0.5 },
+            { k: "combatBloomDamage", l: "Bloom dmg", t: "f", min: 0, max: 100, step: 1 },
+            { k: "combatBloomKnockback", l: "Bloom knock", t: "f", min: 0, max: 30, step: 0.5 },
+            { k: "combatCrystallizeDamage", l: "Crystallise dmg", t: "f", min: 0, max: 60, step: 1 },
+            { k: "combatFreezeDuration", l: "Freeze duration", t: "f", min: 0, max: 8, step: 0.5 },
+            { k: "combatVortexDamagePerSec", l: "Vortex dmg/s", t: "f", min: 0, max: 60, step: 1 },
+            { k: "combatVortexFlingKnockback", l: "Vortex fling", t: "f", min: 0, max: 30, step: 0.5 },
         ],
     },
     {

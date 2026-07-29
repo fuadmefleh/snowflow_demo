@@ -23,6 +23,8 @@ import { initInput, pollInput, endFrame, input, resetInput } from "./core/input.
 import { CameraRig } from "./core/camera.js";
 import { CharacterController } from "./character/controller.js";
 import { Character } from "./character/character.js";
+import { CHARACTER_VARIANTS } from "./character/variants.js";
+import { paletteForIndex } from "./character/palette.js";
 import { SnowContact } from "./character/snowContact.js";
 import { OceanContact } from "./vfx/oceanContact.js";
 import { SprayField } from "./vfx/particles.js";
@@ -31,8 +33,11 @@ import { SpellSystem } from "./spells/spellSystem.js";
 import { PeerRoom } from "./net/peerRoom.js";
 import { NetSync } from "./net/sync.js";
 import { RemotePlayerManager } from "./net/remotePlayers.js";
+import { HealthState } from "./combat/health.js";
+import { HitDetection } from "./combat/hitDetection.js";
 import { Lobby } from "./ui/lobby.js";
 import { Overlay } from "./ui/overlay.js";
+import { CombatHud } from "./ui/combatHud.js";
 import { Sky } from "./render/sky.js";
 import { ShadowSystem } from "./render/shadows.js";
 import { Terrain } from "./terrain/terrain.js";
@@ -49,8 +54,11 @@ const _vel = new Vector3();
  * Boot the WebGPU scene and enter a room. Safe to call more than once — see
  * `leaveToLobby()` below, which tears down everything this function creates.
  * @param {PeerRoom} room already-connected (private) or connecting (public).
+ * @param {{variant: number, paletteIndex: number}} profile the lobby's look picker choice.
  */
-async function enterGame(room) {
+async function enterGame(room, profile) {
+    const myVariant = CHARACTER_VARIANTS[profile.variant] || CHARACTER_VARIANTS[0];
+    const myPalette = paletteForIndex(profile.paletteIndex);
     const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById("view"));
 
     /** Cleanup callbacks for everything this call registers outside its own scope-local objects. */
@@ -163,7 +171,9 @@ async function enterGame(room) {
     character.position.y = world.heightAt(0, 0);
 
     // The figure: skeleton, garment simulation, shell fur.
-    const figure = new Character(scene, world, sky, shadows, character);
+    const figure = new Character(scene, world, sky, shadows, character, {
+        variant: myVariant, palette: myPalette,
+    });
     cleanups.push(onChange("showCharacter", (v) => figure.setVisible(v)));
     figure.registerPrepass(depthPass);
 
@@ -212,6 +222,9 @@ async function enterGame(room) {
     // behind `!isWater`.
     let net = null;
     let remotePlayers = null;
+    let health = null;
+    let hitDetection = null;
+    let combatHud = null;
 
     if (!isWater) {
         net = new NetSync(room);
@@ -232,11 +245,32 @@ async function enterGame(room) {
             4
         );
         spells.onCast = (key, params) => net.relaySpell(key, params);
-        net.onPeerJoined = (peerId, palette) => remotePlayers.spawn(peerId, palette);
+        // Variant affects mesh construction, so a remote avatar is spawned
+        // off its own `PROFILE` message (`onProfile`, below) rather than off
+        // this join event — this just makes sure a newly-connected peer gets
+        // ours in return.
+        net.onPeerJoined = () => net.broadcastProfile(profile);
         net.onPeerLeft = (peerId) => remotePlayers.despawn(peerId);
         net.onMotion = (peerId, snapshot) => remotePlayers.applyMotion(peerId, snapshot);
         net.onBrush = (peerId, args) => world.deform.brush(...args);
         net.onSpell = (peerId, key, params) => remotePlayers.applySpell(peerId, key, params);
+        net.onProfile = (peerId, peerProfile) => remotePlayers.setProfile(peerId, peerProfile);
+
+        // Combat: the five spells become weapons. `health` owns the local
+        // player's own HP/knockout/freeze state; `hitDetection` watches the
+        // local player's own active spells against `remotePlayers.players`
+        // and broadcasts anything that connects; only the peer a hit is
+        // addressed to ever applies it, straight to their own controller —
+        // see `combat/health.js` and `combat/hitDetection.js`.
+        health = new HealthState(character, spells);
+        hitDetection = new HitDetection(
+            spells, remotePlayers,
+            (targetId, key, damage, knock, freeze) => net.relayHit(targetId, key, damage, knock, freeze)
+        );
+        combatHud = new CombatHud();
+        net.onHit = (peerId, hit) => {
+            if (hit.targetId === room.selfId) health.applyHit(hit);
+        };
     }
 
     // The rig needs ground heights to keep the spring arm above the snow.
@@ -385,6 +419,9 @@ async function enterGame(room) {
         if (!isWater) {
             net.maybeSendMotion(dt, character);
             remotePlayers.update(dt);
+            hitDetection.update(dt);
+            health.update(dt);
+            combatHud.update(health.hp, S.combatHpMax, health.knockedOut);
         }
         const tSpells = performance.now();
         world.update(rig.camera.position, character.position, dt);
@@ -435,32 +472,34 @@ async function enterGame(room) {
         // net/remotePlayers are only constructed on the land branch — see the
         // "multiplayer" section above. Both are null on the water map; `room`
         // itself is always real, land or water (see that section for why).
-        room, net, remotePlayers,
+        room, net, remotePlayers, health, hitDetection,
         S, input, perfStats: stats,
     };
 
     const leaveBtn = document.getElementById("leave-room");
     if (leaveBtn) leaveBtn.classList.add("show");
+    combatHud?.show();
 
     currentSession = {
-        cleanups, engine, scene, room, remotePlayers, overlay,
+        cleanups, engine, scene, room, remotePlayers, overlay, combatHud,
         stopRenderLoop: () => engine.stopRenderLoop(),
     };
 }
 
-/** @type {{cleanups: (() => void)[], engine: any, scene: any, room: PeerRoom, remotePlayers: RemotePlayerManager|null, overlay: Overlay, stopRenderLoop: () => void}|null} */
+/** @type {{cleanups: (() => void)[], engine: any, scene: any, room: PeerRoom, remotePlayers: RemotePlayerManager|null, overlay: Overlay, combatHud: CombatHud|null, stopRenderLoop: () => void}|null} */
 let currentSession = null;
 let sessionGen = 0;
 
 /** Tear down everything the current `enterGame()` call created. Safe to call when nothing is active. */
 function teardownCurrentSession() {
     if (!currentSession) return;
-    const { cleanups, engine, scene, room, remotePlayers, overlay, stopRenderLoop } = currentSession;
+    const { cleanups, engine, scene, room, remotePlayers, overlay, combatHud, stopRenderLoop } = currentSession;
     stopRenderLoop();
     for (const fn of cleanups) fn();
     if (document.pointerLockElement) document.exitPointerLock();
     resetInput();
     overlay.dispose();
+    combatHud?.hide();
     // null on the water map — multiplayer gameplay integration is skipped
     // there, though `room` itself (below) is always real and always disposed.
     remotePlayers?.dispose();
@@ -483,8 +522,8 @@ function leaveToLobby() {
 }
 
 const lobby = new Lobby({
-    onEnter: (room) => {
-        enterGame(room).catch((err) => {
+    onEnter: (room, profile) => {
+        enterGame(room, profile).catch((err) => {
             console.error(err);
             loading.fail("Startup failed — see console.");
             room.dispose();

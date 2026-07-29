@@ -10,12 +10,17 @@
  * caller can drop the message outright.
  */
 
+import { CHARACTER_VARIANTS } from "../character/variants.js";
+import { CHAR_PALETTES } from "../character/palette.js";
+
 export const MSG = {
     HELLO: "hello",
     BYE: "bye",
     MOTION: "motion",
     BRUSH: "brush",
     SPELL: "spell",
+    PROFILE: "profile",
+    HIT: "hit",
 };
 
 function clamp(v, lo, hi) {
@@ -136,4 +141,59 @@ export function clampSpellPayload(key, payload) {
     }
     // key === 5, Vortex: no params; the caster's own synced position drives it.
     return {};
+}
+
+/** Bounds on an `MSG.HIT` payload's numeric fields — generous relative to the
+ *  Combat settings sliders' own max ends, but not unbounded. */
+const HIT_DAMAGE_MAX = 100;
+const HIT_KNOCK_MAX = 40;
+const HIT_FREEZE_MAX = 10;
+
+/**
+ * Validate and clamp a combat-hit relay payload — the caster's client detects
+ * a hit locally and broadcasts this; every peer trusts it the same way brush
+ * and spell events already are, but only the peer whose id matches `targetId`
+ * ever applies it (see `net/sync.js` and `main.js`'s `net.onHit`).
+ * @param {any} payload expected: {targetId, key, damage, knock, freeze}
+ * @returns {{targetId: string, key: number, damage: number, knock: {x:number,z:number}|null, freeze: number}|null}
+ */
+export function clampHitPayload(payload) {
+    if (!payload || typeof payload !== "object") return null;
+    const { targetId, key, damage, knock, freeze } = payload;
+    if (typeof targetId !== "string" || !targetId) return null;
+    if (typeof key !== "number" || key < 1 || key > 5 || !Number.isInteger(key)) return null;
+    if (!isFiniteNum(damage)) return null;
+
+    let k = null;
+    if (knock !== null && knock !== undefined) {
+        if (typeof knock !== "object" || !isFiniteNum(knock.x) || !isFiniteNum(knock.z)) return null;
+        k = {
+            x: clamp(knock.x, -HIT_KNOCK_MAX, HIT_KNOCK_MAX),
+            z: clamp(knock.z, -HIT_KNOCK_MAX, HIT_KNOCK_MAX),
+        };
+    }
+
+    return {
+        targetId,
+        key,
+        damage: clamp(damage, 0, HIT_DAMAGE_MAX),
+        knock: k,
+        freeze: clamp(isFiniteNum(freeze) ? freeze : 0, 0, HIT_FREEZE_MAX),
+    };
+}
+
+/**
+ * Validate a lobby-chosen look, relayed on connect so a remote peer's
+ * `Character` is built with the right silhouette/palette from the start —
+ * variant affects mesh construction, so it can't be swapped after the fact
+ * the way a plain colour tint could.
+ * @param {any} payload expected: {variant, paletteIndex}
+ * @returns {{variant: number, paletteIndex: number}|null}
+ */
+export function clampProfile(payload) {
+    if (!payload || typeof payload !== "object") return null;
+    const { variant, paletteIndex } = payload;
+    if (!Number.isInteger(variant) || variant < 0 || variant >= CHARACTER_VARIANTS.length) return null;
+    if (!Number.isInteger(paletteIndex) || paletteIndex < 0 || paletteIndex >= CHAR_PALETTES.length) return null;
+    return { variant, paletteIndex };
 }

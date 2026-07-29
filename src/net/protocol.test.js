@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { MSG, clampBrush, clampMotion, clampSpellPayload } from "./protocol.js";
+import { MSG, clampBrush, clampMotion, clampSpellPayload, clampProfile, clampHitPayload } from "./protocol.js";
+import { CHARACTER_VARIANTS } from "../character/variants.js";
+import { CHAR_PALETTES } from "../character/palette.js";
 
 describe("MSG", () => {
     it("has one string constant per message type", () => {
@@ -8,6 +10,8 @@ describe("MSG", () => {
         expect(MSG.MOTION).toBe("motion");
         expect(MSG.BRUSH).toBe("brush");
         expect(MSG.SPELL).toBe("spell");
+        expect(MSG.PROFILE).toBe("profile");
+        expect(MSG.HIT).toBe("hit");
     });
 });
 
@@ -93,5 +97,67 @@ describe("clampSpellPayload", () => {
         expect(clampSpellPayload(1.5, {})).toBeNull();
         expect(clampSpellPayload(1, null)).toBeNull();
         expect(clampSpellPayload(3, { x: "nope", y: 1, z: 1 })).toBeNull();
+    });
+});
+
+describe("clampProfile", () => {
+    it("passes through a valid profile", () => {
+        expect(clampProfile({ variant: 1, paletteIndex: 2 })).toEqual({ variant: 1, paletteIndex: 2 });
+    });
+
+    it("accepts every real variant and palette index", () => {
+        for (let v = 0; v < CHARACTER_VARIANTS.length; v++) {
+            for (let p = 0; p < CHAR_PALETTES.length; p++) {
+                expect(clampProfile({ variant: v, paletteIndex: p })).toEqual({ variant: v, paletteIndex: p });
+            }
+        }
+    });
+
+    it("rejects out-of-range, non-integer or missing fields", () => {
+        expect(clampProfile({ variant: -1, paletteIndex: 0 })).toBeNull();
+        expect(clampProfile({ variant: CHARACTER_VARIANTS.length, paletteIndex: 0 })).toBeNull();
+        expect(clampProfile({ variant: 0, paletteIndex: CHAR_PALETTES.length })).toBeNull();
+        expect(clampProfile({ variant: 1.5, paletteIndex: 0 })).toBeNull();
+        expect(clampProfile({ variant: 0 })).toBeNull();
+        expect(clampProfile(null)).toBeNull();
+        expect(clampProfile("nope")).toBeNull();
+    });
+});
+
+describe("clampHitPayload", () => {
+    it("passes through a valid hit with a knockback vector", () => {
+        const out = clampHitPayload({ targetId: "peer-1", key: 3, damage: 34, knock: { x: 5, z: -5 }, freeze: 0 });
+        expect(out).toEqual({ targetId: "peer-1", key: 3, damage: 34, knock: { x: 5, z: -5 }, freeze: 0 });
+    });
+
+    it("accepts a null knock (e.g. Crystallise's freeze-only hit)", () => {
+        const out = clampHitPayload({ targetId: "peer-1", key: 4, damage: 10, knock: null, freeze: 2.5 });
+        expect(out).toEqual({ targetId: "peer-1", key: 4, damage: 10, knock: null, freeze: 2.5 });
+    });
+
+    it("defaults a missing freeze to 0", () => {
+        const out = clampHitPayload({ targetId: "peer-1", key: 1, damage: 12, knock: { x: 1, z: 0 } });
+        expect(out.freeze).toBe(0);
+    });
+
+    it("clamps damage, knock and freeze to safe ranges", () => {
+        const out = clampHitPayload({
+            targetId: "peer-1", key: 5, damage: 99999,
+            knock: { x: 9999, z: -9999 }, freeze: 9999,
+        });
+        expect(out.damage).toBe(100);
+        expect(out.knock).toEqual({ x: 40, z: -40 });
+        expect(out.freeze).toBe(10);
+    });
+
+    it("rejects a malformed payload", () => {
+        expect(clampHitPayload(null)).toBeNull();
+        expect(clampHitPayload({ targetId: "", key: 1, damage: 1 })).toBeNull();
+        expect(clampHitPayload({ targetId: "p", key: 0, damage: 1 })).toBeNull();
+        expect(clampHitPayload({ targetId: "p", key: 6, damage: 1 })).toBeNull();
+        expect(clampHitPayload({ targetId: "p", key: 1.5, damage: 1 })).toBeNull();
+        expect(clampHitPayload({ targetId: "p", key: 1, damage: "nope" })).toBeNull();
+        expect(clampHitPayload({ targetId: "p", key: 1, damage: 1, knock: { x: "nope", z: 0 } })).toBeNull();
+        expect(clampHitPayload({ targetId: "p", key: 1, damage: 1, knock: "nope" })).toBeNull();
     });
 });

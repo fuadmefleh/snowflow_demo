@@ -75,6 +75,15 @@ export class CharacterController {
         this.breath = 1;
 
         /**
+         * True while combat has taken movement away — knocked out or frozen
+         * by a hit. Set by `combat/health.js`; read here only. Knockback is
+         * still an instant velocity change applied directly by that module,
+         * so a character can still be seen sliding to a stop while frozen —
+         * only the *steering* systems below are skipped.
+         */
+        this.frozen = false;
+
+        /**
          * 0 = not casting, 1 = fully in the bending stance. Written by the spell
          * system, read by the figure.
          *
@@ -141,7 +150,8 @@ export class CharacterController {
 
         this.inWater = S.surfaceTheme === "water" && !this.terrain.isLand(this.position.x, this.position.z);
 
-        if (this.surf > 0.5) this._surfStep(h, rig);
+        if (this.frozen) this._decelStep(h);
+        else if (this.surf > 0.5) this._surfStep(h, rig);
         else if (this.inWater) this._swimStep(h);
         else this._walkStep(h);
 
@@ -221,6 +231,17 @@ export class CharacterController {
                 this.velocity.x *= k;
                 this.velocity.z *= k;
             }
+        }
+    }
+
+    /** No steering input accepted — just bleed off whatever velocity there is. */
+    _decelStep(h) {
+        const d = WALK_DECEL * h;
+        const s = Math.hypot(this.velocity.x, this.velocity.z);
+        if (s > 0.0001) {
+            const k = Math.max(0, s - d) / s;
+            this.velocity.x *= k;
+            this.velocity.z *= k;
         }
     }
 

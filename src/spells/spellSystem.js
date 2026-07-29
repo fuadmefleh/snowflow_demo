@@ -119,6 +119,14 @@ export class SpellSystem {
         this.debugRibbon = false;
 
         /**
+         * False while the local player is knocked out or frozen — set by
+         * `combat/health.js`. New casts are refused and anything already in
+         * flight is cancelled the moment this flips, the same as `showSpells`
+         * being switched off (see `_dispatch` below).
+         */
+        this.inputEnabled = true;
+
+        /**
          * Fired once per discrete cast or hold-state transition, with the
          * exact params the trigger used — the relay point for multiplayer.
          * `null` in single-player; set by `net/sync.js` when connected.
@@ -176,7 +184,7 @@ export class SpellSystem {
 
         this.lights.begin();
 
-        if (S.showSpells !== false) this._dispatch();
+        if (S.showSpells !== false && this.inputEnabled) this._dispatch();
         else this._cancelAll();
 
         for (let i = 0; i < this.spells.length; i++) this.spells[i].update(dt);
@@ -289,6 +297,11 @@ export class SpellSystem {
 
     _cancelAll() {
         for (let i = 0; i < this.spells.length; i++) this.spells[i].cancel();
+    }
+
+    /** Cancel everything in flight right now — called on knockout. */
+    cancelAll() {
+        this._cancelAll();
     }
 
     /** Live spell count, for the overlay. */
