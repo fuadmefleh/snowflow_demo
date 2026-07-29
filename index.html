@@ -190,6 +190,144 @@
     }
 
     #net-note.show { opacity: 1; }
+
+    /* ---------------------------------------------------------------- lobby */
+
+    #lobby {
+        position: fixed;
+        inset: 0;
+        z-index: 90;
+        display: none;
+        place-items: center;
+        background:
+            radial-gradient(120% 90% at 50% 42%, #16202e 0%, #0a1019 55%, #05080d 100%);
+    }
+
+    #lobby.show { display: grid; }
+
+    .lobby-inner {
+        position: relative;
+        width: min(420px, 84vw);
+        text-align: center;
+    }
+
+    .lobby-actions {
+        display: flex;
+        flex-direction: column;
+        gap: 0.7em;
+        margin-top: 3.2em;
+    }
+
+    .lobby-actions.lobby-hidden { display: none; }
+
+    .lobby-btn {
+        appearance: none;
+        border: 1px solid rgba(219, 230, 242, 0.22);
+        background: rgba(219, 230, 242, 0.04);
+        color: var(--frost);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 400;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+        padding: 0.9em 1em;
+        cursor: pointer;
+        transition: border-color 220ms ease, background 220ms ease;
+    }
+
+    .lobby-btn:hover:not(:disabled) {
+        border-color: var(--accent);
+        background: rgba(143, 196, 232, 0.08);
+    }
+
+    .lobby-btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+    }
+
+    .lobby-join-row {
+        display: flex;
+        gap: 0.5em;
+    }
+
+    .lobby-join-row .lobby-btn {
+        flex: 0 0 auto;
+    }
+
+    .lobby-input {
+        flex: 1 1 auto;
+        min-width: 0;
+        appearance: none;
+        border: 1px solid rgba(219, 230, 242, 0.22);
+        background: rgba(219, 230, 242, 0.04);
+        color: var(--frost);
+        font-family: inherit;
+        font-size: 11px;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+        text-align: center;
+        padding: 0.9em 0.6em;
+    }
+
+    .lobby-input:disabled { opacity: 0.4; }
+    .lobby-input:focus { outline: none; border-color: var(--accent); }
+    .lobby-input::placeholder { color: var(--frost-dim); text-transform: none; letter-spacing: 0.05em; }
+
+    .lobby-status {
+        margin-top: 1.4em;
+        min-height: 1.4em;
+        font-size: 10px;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--frost-dim);
+    }
+
+    .lobby-status.error { color: #e8a08f; }
+
+    .lobby-code-display {
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        gap: 1em;
+        margin-top: 3.2em;
+    }
+
+    .lobby-code-display.show { display: flex; }
+
+    .lobby-code-text {
+        font-size: clamp(28px, 5vw, 40px);
+        font-weight: 200;
+        letter-spacing: 0.3em;
+        text-indent: 0.3em;
+        color: var(--accent);
+    }
+
+    .lobby-code-hint {
+        font-size: 10px;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--frost-dim);
+    }
+
+    /* --------------------------------------------------------- leave room */
+
+    #leave-room {
+        position: fixed;
+        left: 24px;
+        top: 22px;
+        z-index: 50;
+        display: none;
+        font-size: 10px;
+        letter-spacing: 0.2em;
+        text-transform: uppercase;
+        color: rgba(219, 230, 242, 0.42);
+        text-shadow: 0 1px 12px rgba(0, 0, 0, 0.8);
+        cursor: pointer;
+        transition: color 200ms ease;
+    }
+
+    #leave-room.show { display: block; }
+    #leave-room:hover { color: var(--frost); }
 </style>
 </head>
 <body>
@@ -197,6 +335,33 @@
 
     <div id="hint">click to look &nbsp;·&nbsp; wasd to move &nbsp;·&nbsp; f1 for settings</div>
     <div id="net-note"></div>
+    <div id="leave-room">‹ leave to lobby</div>
+
+    <div id="lobby">
+        <div class="lobby-inner">
+            <div class="wordmark">SNOWFLOW</div>
+
+            <div class="lobby-actions" id="lobby-actions">
+                <button class="lobby-btn" id="lobby-public" type="button">Play Public</button>
+                <button class="lobby-btn" id="lobby-create" type="button">Create Private Room</button>
+                <div class="lobby-join-row">
+                    <input
+                        class="lobby-input" id="lobby-code-input" type="text"
+                        placeholder="room code" maxlength="6" autocomplete="off" spellcheck="false"
+                    />
+                    <button class="lobby-btn" id="lobby-join" type="button">Join</button>
+                </div>
+            </div>
+
+            <div class="lobby-code-display" id="lobby-code-display">
+                <div class="lobby-code-text" id="lobby-code-text"></div>
+                <div class="lobby-code-hint">share this code, then</div>
+                <button class="lobby-btn" id="lobby-start" type="button">Start ▶</button>
+            </div>
+
+            <div class="lobby-status" id="lobby-status"></div>
+        </div>
+    </div>
 
     <div id="boot">
         <div class="boot-inner">
