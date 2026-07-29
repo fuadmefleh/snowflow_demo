@@ -181,7 +181,7 @@ async function boot() {
     spells.registerPrepass(depthPass);
 
     const remotePlayers = new RemotePlayerManager(
-        scene, terrain, sky, shadows, spray,
+        scene, terrain, sky, shadows, depthPass, spray,
         { water: spells.water, crystals: spells.crystals, lights: spells.lights },
         4
     );
@@ -238,6 +238,15 @@ async function boot() {
     // ------------------------------------------------------------ networking
     // Best-effort: no RTCPeerConnection, an unreachable broker, or every room
     // slot full all fall back to solo play, with a small transient note.
+    //
+    // Deliberately NOT awaited. `PeerRoom.connect()` can take up to
+    // `maxSlots * CONNECT_TIMEOUT_MS` (up to ~30s) to give up on an
+    // unreachable broker, and this networking block runs before the render
+    // loop starts — awaiting it here would leave the loading screen frozen
+    // for however long that takes, turning a documented, deliberate "fail
+    // silently into solo" posture into a broken-looking boot. The run loop
+    // starts immediately regardless; multiplayer attaches (or shows the
+    // solo-fallback note) whenever the connect attempt actually resolves.
     const netNote = document.getElementById("net-note");
     const showNetNote = (text) => {
         if (!netNote) return;
@@ -248,12 +257,16 @@ async function boot() {
     if (!window.RTCPeerConnection) {
         showNetNote("multiplayer unavailable in this browser · playing solo");
     } else {
-        try {
-            await room.connect();
-        } catch (err) {
+        room.connect().then(() => {
+            // The spec calls out auto-joining a public room as something
+            // that must not happen silently — this is that acknowledgement,
+            // not just the failure-path notes below.
+            const n = room.memberIds.length + 1;
+            showNetNote(`multiplayer connected · ${n} player${n === 1 ? "" : "s"}`);
+        }).catch((err) => {
             console.debug("[net] multiplayer unavailable:", err);
             showNetNote("multiplayer unreachable · playing solo");
-        }
+        });
     }
 
     // ------------------------------------------------------------- run loop

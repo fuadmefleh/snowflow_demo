@@ -25,6 +25,7 @@ import { Bloom } from "../spells/bloom.js";
 import { Crystallize } from "../spells/crystallize.js";
 import { Vortex } from "../spells/vortex.js";
 import { lerpSnapshot } from "./interp.js";
+import { paletteForPeer } from "./palette.js";
 
 /** Seconds of deliberate render delay, so there is always a snapshot on each side to interpolate between. */
 const INTERP_DELAY = 0.10;
@@ -81,12 +82,36 @@ function makeFakeRig(controller) {
     };
 }
 
+/**
+ * A deform sink that discards every brush.
+ *
+ * A remote player's own spell simulation (`Sweep`/`Bloom`/etc., instantiated
+ * below) writes brushes purely as a *side effect* of animating the visual
+ * water/ice geometry — the terrain marks those brushes would produce are
+ * ALREADY being written by the *caster's* relayed brush events (see
+ * `NetSync.wrapDeform` and `main.js`'s `net.onBrush`), which every peer
+ * replays into the real `terrain.deform`. If this context also wrote to the
+ * real field, every spell's crater/trench would be stamped twice on every
+ * receiving peer — once from the relayed event, once from this local replay
+ * — at roughly double depth and at a slightly different (interpolated,
+ * re-randomised) position than the caster's own. This sink is what keeps
+ * that from happening: the remote spell simulation still runs, still looks
+ * right, and simply never touches the shared terrain state a second time.
+ */
+const NULL_DEFORM = { brush() {} };
+
 class RemotePlayer {
-    constructor(scene, terrain, sky, shadows, spray, pools, palette, castsShadows) {
+    constructor(scene, terrain, sky, shadows, depthPass, spray, pools, palette, castsShadows) {
         this.controller = makeShadowController();
         this.character = new Character(scene, terrain, sky, shadows, this.controller, {
             palette, castsShadows,
         });
+        // Depth prepass feeds TAA reprojection, DOF, light shafts and SSR —
+        // registered unconditionally (not capped like shadow casting; it's
+        // far cheaper, matching what the local player's own Character always
+        // gets) so remote avatars don't ghost/smear/wrong-blur under those
+        // passes the way an unregistered mesh would.
+        this.character.registerPrepass(depthPass);
         this.fakeRig = makeFakeRig(this.controller);
 
         this.ctx = {
@@ -94,7 +119,7 @@ class RemotePlayer {
             figure: this.character.figure,
             rig: this.fakeRig,
             terrain,
-            deform: terrain.deform,
+            deform: NULL_DEFORM,
             spray,
             water: pools.water,
             crystals: pools.crystals,
@@ -209,11 +234,12 @@ class RemotePlayer {
 }
 
 export class RemotePlayerManager {
-    constructor(scene, terrain, sky, shadows, spray, pools, maxShadowCasters) {
+    constructor(scene, terrain, sky, shadows, depthPass, spray, pools, maxShadowCasters) {
         this.scene = scene;
         this.terrain = terrain;
         this.sky = sky;
         this.shadows = shadows;
+        this.depthPass = depthPass;
         this.spray = spray;
         this.pools = pools;
         this.maxShadowCasters = maxShadowCasters || 4;
@@ -225,7 +251,7 @@ export class RemotePlayerManager {
         if (this.players.has(peerId)) return;
         const castsShadows = this.players.size < this.maxShadowCasters;
         const rp = new RemotePlayer(
-            this.scene, this.terrain, this.sky, this.shadows, this.spray,
+            this.scene, this.terrain, this.sky, this.shadows, this.depthPass, this.spray,
             this.pools, palette, castsShadows
         );
         this.players.set(peerId, rp);
@@ -238,14 +264,27 @@ export class RemotePlayerManager {
         this.players.delete(peerId);
     }
 
+    /**
+     * A peer id this manager has never spawned (or has since despawned via
+     * `TIMEOUT`) is treated as a fresh join, not dropped — see the
+     * `applyMotion`/`applySpell` note in the Interfaces section above for
+     * why this matters: it's the self-healing half of a backgrounded tab's
+     * motion sends stalling out and this manager reaping them after
+     * `TIMEOUT` seconds of silence. `paletteForPeer` is a pure function of
+     * `peerId`, so the returning player gets the exact same tint back.
+     */
+    _ensureSpawned(peerId) {
+        if (!this.players.has(peerId)) this.spawn(peerId, paletteForPeer(peerId));
+    }
+
     applyMotion(peerId, snapshot) {
-        const rp = this.players.get(peerId);
-        if (rp) rp.applyMotion(snapshot);
+        this._ensureSpawned(peerId);
+        this.players.get(peerId).applyMotion(snapshot);
     }
 
     applySpell(peerId, key, params) {
-        const rp = this.players.get(peerId);
-        if (rp) rp.applySpell(key, params);
+        this._ensureSpawned(peerId);
+        this.players.get(peerId).applySpell(key, params);
     }
 
     /** Must run before `terrain.update()` — spells enqueue brushes here. */

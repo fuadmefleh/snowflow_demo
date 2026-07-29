@@ -152,6 +152,11 @@ export class PeerRoom {
         if (!helloResult) return "unreachable";
         if (helloResult.type === "full") return "full";
         if (helloResult.type !== "welcome") return "unreachable";
+        // A malicious or buggy anchor's `members` isn't trusted structure —
+        // a non-array (e.g. a string, which `for...of` would iterate one
+        // character at a time as bogus peer ids) must not reach the connect
+        // loop below.
+        if (!Array.isArray(helloResult.members)) return "unreachable";
 
         this._setConn(anchorId, "events", anchorEvents);
         this._attachEvents(anchorId, anchorEvents);
@@ -220,7 +225,15 @@ export class PeerRoom {
             // the earlier bug here: it left two `data` listeners on the same
             // connection, so every later message fired `onEvent` twice.
             conn.once("data", (msg) => {
-                if (this.isAnchor && msg && msg.type === "hello") {
+                // Remote input, untrusted shape. A non-object first message
+                // (from a buggy or hostile peer) is dropped rather than
+                // dereferenced — note this is a `once` listener, so a
+                // malformed *first* message does leave this one connection
+                // permanently unhandled rather than retrying; that's an
+                // accepted, narrow trade-off for not crashing the receive
+                // path, not a full malformed-input recovery story.
+                if (!msg || typeof msg !== "object") return;
+                if (this.isAnchor && msg.type === "hello") {
                     if (this._conns.size >= this.maxPeers) {
                         conn.send({ type: "full" });
                         return;
@@ -287,7 +300,8 @@ export class PeerRoom {
 
     _attachEvents(peerId, conn) {
         conn.on("data", (msg) => {
-            if (msg && msg.type === "hello") return; // handled in _wireIncoming for the anchor
+            if (!msg || typeof msg !== "object") return; // untrusted shape, not a `once` listener so this is safe to just ignore
+            if (msg.type === "hello") return; // handled in _wireIncoming for the anchor
             if (this.onEvent) this.onEvent(peerId, msg.type, msg.payload);
         });
         conn.on("close", () => this._handlePeerLeft(peerId));
