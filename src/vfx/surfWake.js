@@ -173,7 +173,7 @@ export class SurfWake {
                     "fogDensity", "fogHeightFalloff", "fogStart", "aerialStrength",
                     "ambientIntensity", "sssStrength",
                     "glintIntensity", "glintGrazing", "wakeTime", "wakeDebug",
-                    "themeSand",
+                    "themeSand", "themeWater",
                     ...SPELL_LIGHT_UNIFORMS,
                 ],
                 samplers: ["wakeTex", "skyLUT", "cascade0", "cascade1", "cascade2"],
@@ -279,7 +279,7 @@ export class SurfWake {
         // Below a walking pace there is nothing being displaced, and laying
         // samples anyway leaves a knot of overlapping wall wherever the player
         // coasted to a stop.
-        const active = ch.surf > 0.06 && ch.speed > 1.6;
+        const active = ch.surf > 0.06 && ch.speed > 1.6 && !ch.diving;
 
         if (active) {
             if (!this._active) this._maybeRestart();
@@ -641,6 +641,7 @@ export class SurfWake {
         m.setFloat("glintIntensity", S.glintIntensity);
         m.setFloat("glintGrazing", S.glintGrazing);
         m.setFloat("themeSand", S.surfaceTheme === "sand" ? 1 : 0);
+        m.setFloat("themeWater", S.surfaceTheme === "water" ? 1 : 0);
 
         for (let i = 0; i < this._depthMats.length; i++) {
             this._depthMats[i].setFloat("wakeCount", this._count);

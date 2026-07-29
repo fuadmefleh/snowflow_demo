@@ -24,6 +24,7 @@ import { CameraRig } from "./core/camera.js";
 import { CharacterController } from "./character/controller.js";
 import { Character } from "./character/character.js";
 import { SnowContact } from "./character/snowContact.js";
+import { OceanContact } from "./vfx/oceanContact.js";
 import { SprayField } from "./vfx/particles.js";
 import { SurfWake } from "./vfx/surfWake.js";
 import { SpellSystem } from "./spells/spellSystem.js";
@@ -170,11 +171,13 @@ async function enterGame(room) {
     const spray = new SprayField(scene, world, sky, shadows);
 
     // Feet and the surf groove write into the terrain state buffer through
-    // here — only meaningful where there is a deformable terrain buffer.
-    // Water has no equivalent yet (Task 11 adds `OceanContact`), so on the
-    // water branch this stays null rather than constructing `SnowContact`
-    // against `Ocean`'s no-op `deform` stub.
-    let contact = null;
+    // here — only meaningful where there is a deformable terrain buffer, so
+    // land gets `SnowContact` against that buffer. Water has no such buffer
+    // (`Ocean.deform` is a no-op stub) and instead gets `OceanContact`'s
+    // splash/bubble particles, which only need `spray` — constructed here
+    // rather than in the `!isWater` block below because it doesn't need
+    // `relayedDeform`, which is defined only inside that block.
+    let contact = isWater ? new OceanContact(character, spray) : null;
 
     // The breaking wave, its bow crest and the plume it sheds.
     const wake = new SurfWake(scene, sky, shadows, character, spray, world);
