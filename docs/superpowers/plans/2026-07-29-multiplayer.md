@@ -1017,8 +1017,15 @@ export class PeerRoom {
                 return;
             }
 
-            // "events" connection — may be a brand-new joiner (anchor role only).
-            conn.on("data", (msg) => {
+            // "events" connection. A brand-new joiner's very first message is
+            // always `hello` (anchor role only) — inspect exactly one message
+            // to decide, then hand off to `_attachEvents` for everything
+            // after. `_attachEvents` registers its own `data`/`close`
+            // listeners, so this first-message check must use `once` and must
+            // NOT also register an ongoing listener itself — doing both was
+            // an earlier bug here: it left two `data` listeners on the same
+            // connection, so every later message fired `onEvent` twice.
+            conn.once("data", (msg) => {
                 if (this.isAnchor && msg && msg.type === "hello") {
                     if (this._conns.size >= this.maxPeers) {
                         conn.send({ type: "full" });
@@ -1032,13 +1039,15 @@ export class PeerRoom {
                     if (this.onPeerJoined) this.onPeerJoined(conn.peer);
                     return;
                 }
+                // Not a hello — this is a fellow mesh member connecting
+                // directly (see `_connectToPeer`), and `msg` is its first
+                // real event. Wire ongoing handling, then deliver this one.
+                if (!this._conns.has(conn.peer)) {
+                    this._conns.set(conn.peer, { events: conn, state: null });
+                }
+                this._attachEvents(conn.peer, conn);
                 if (this.onEvent) this.onEvent(conn.peer, msg.type, msg.payload);
             });
-            conn.on("close", () => this._handlePeerLeft(conn.peer));
-
-            if (!this._conns.has(conn.peer)) {
-                this._conns.set(conn.peer, { events: conn, state: null });
-            }
         });
     }
 
@@ -1153,6 +1162,8 @@ console.log("tab2 anchor:", room2.isAnchor, "room:", room2.roomId, "members:", r
 Expected: `tab2 anchor: false room: snowflow-room-0 members: ["snowflow-room-0"]`, and tab 1's console logs `tab1: joined by <tab2's random id>`.
 
 Then in tab 1: `room1.broadcastEvent("test", {hi: 1})`. Expected in tab 2 (after setting `room2.onEvent = (id, type, payload) => console.log("tab2 got", type, payload, "from", id)` beforehand): `tab2 got test {hi: 1} from snowflow-room-0`.
+
+Then test the reverse direction — the anchor receiving from a joined member, which exercises the hello-handoff path in `_wireIncoming` (this is the direction an earlier version of this code double-fired `onEvent` on): in tab 2, `room2.broadcastEvent("test2", {hi: 2})`. In tab 1 (after setting `room1.onEvent = (id, type, payload) => console.log("tab1 got", type, payload, "from", id)` beforehand), expect the log to appear **exactly once**: `tab1 got test2 {hi: 2} from <tab2's id>`.
 
 Close tab 1. Expected in tab 2's console: `tab2: peer left` (wire this via `room2.onPeerLeft = id => console.log("tab2: peer left", id)` before closing) — confirms disconnect detection.
 
