@@ -1006,7 +1006,7 @@ export class PeerRoom {
         if (helloResult.type === "full") return "full";
         if (helloResult.type !== "welcome") return "unreachable";
 
-        this._conns.set(anchorId, { events: anchorEvents, state: null });
+        this._setConn(anchorId, "events", anchorEvents);
         this._attachEvents(anchorId, anchorEvents);
         this._openStateChannel(anchorId);
         this._announceJoin(anchorId);
@@ -1035,13 +1035,29 @@ export class PeerRoom {
         if (this.onPeerJoined) this.onPeerJoined(peerId);
     }
 
+    /**
+     * Merge one half (`"events"` or `"state"`) of a peer's connection pair
+     * into `_conns`, preserving whichever half is already tracked.
+     *
+     * The events and state connections for one peer are set up at different
+     * times, by different code paths, and race against each other — a naive
+     * `this._conns.set(peerId, {events, state: null})` from whichever side
+     * runs second silently wipes out the half the other side already
+     * recorded. That exact bug shipped twice here (once overwriting, once
+     * skipping-if-already-present) before landing on "always merge" as the
+     * one safe pattern — every write to `_conns` goes through this method.
+     */
+    _setConn(peerId, kind, conn) {
+        const existing = this._conns.get(peerId) || { events: null, state: null };
+        existing[kind] = conn;
+        this._conns.set(peerId, existing);
+    }
+
     /** Anchor-side: react to incoming connections (both roles use this). */
     _wireIncoming() {
         this.peer.on("connection", (conn) => {
             if (conn.label === "state") {
-                const existing = this._conns.get(conn.peer) || { events: null, state: null };
-                existing.state = conn;
-                this._conns.set(conn.peer, existing);
+                this._setConn(conn.peer, "state", conn);
                 conn.on("data", (msg) => {
                     if (this.onState) this.onState(conn.peer, msg);
                 });
@@ -1064,7 +1080,7 @@ export class PeerRoom {
                     }
                     const members = Array.from(this._conns.keys());
                     conn.send({ type: "welcome", members });
-                    this._conns.set(conn.peer, { events: conn, state: null });
+                    this._setConn(conn.peer, "events", conn);
                     this._attachEvents(conn.peer, conn);
                     this._openStateChannel(conn.peer);
                     this._announceJoin(conn.peer);
@@ -1080,9 +1096,16 @@ export class PeerRoom {
                 // this path (its only "join" is the anchor <-> joiner pair,
                 // already announced elsewhere), which is why this needs a
                 // 3-tab test, not a 2-tab one, to catch.
-                if (!this._conns.has(conn.peer)) {
-                    this._conns.set(conn.peer, { events: conn, state: null });
-                }
+                //
+                // `_setConn` (not a plain `_conns.set`) matters here for a
+                // second reason: if this peer's state connection already
+                // raced ahead and populated `_conns.get(conn.peer).state`,
+                // a skip-if-already-present guard would leave `events`
+                // permanently `null` — silently breaking `broadcastEvent`/
+                // `sendEvent` *to* this peer, even though messages *from*
+                // them keep working. `_setConn` merges instead of skipping,
+                // so this can't happen.
+                this._setConn(conn.peer, "events", conn);
                 this._attachEvents(conn.peer, conn);
                 this._announceJoin(conn.peer);
                 if (this.onEvent) this.onEvent(conn.peer, msg.type, msg.payload);
@@ -1094,7 +1117,7 @@ export class PeerRoom {
     _connectToPeer(peerId) {
         const events = this.peer.connect(peerId, { reliable: true, label: "events" });
         events.once("open", () => {
-            this._conns.set(peerId, { events, state: this._conns.get(peerId)?.state || null });
+            this._setConn(peerId, "events", events);
             this._attachEvents(peerId, events);
             this._openStateChannel(peerId);
             this._announceJoin(peerId);
@@ -1110,9 +1133,7 @@ export class PeerRoom {
         state.on("data", (msg) => {
             if (this.onState) this.onState(peerId, msg);
         });
-        const entry = this._conns.get(peerId) || { events: null, state: null };
-        entry.state = state;
-        this._conns.set(peerId, entry);
+        this._setConn(peerId, "state", state);
     }
 
     _attachEvents(peerId, conn) {
@@ -1985,3 +2006,4 @@ git commit -m "Add ?peers=N dev flag to auto-open multiple local windows"
   1. `_wireIncoming` registered its own `data`/`close` listeners on every incoming "events" connection AND called `_attachEvents` (which registers its own) from inside the hello branch — double-registration meant `onEvent` fired twice for every message from a directly-joined member. Fixed by switching to `conn.once("data", ...)` to inspect exactly the first message before handing off to `_attachEvents` for everything after.
   2. While fixing #1, found the non-hello branch never fired `onPeerJoined` — meaning in a 3+ member room, a non-anchor member would never learn about (and never spawn an avatar for) a peer who connected directly to it rather than to the anchor. A 2-person room can't exercise this path, which is why it survived the original design; Task 6's manual verification now includes a third tab specifically to catch it.
   3. The task reviewer then caught a subtler problem with fix #2's own `isNewPeer = !this._conns.has(conn.peer)` check: `_conns` also gets populated by the *separate*, unconditional "state" connection handler, which typically completes (racing ahead of the gameplay-driven first "events" message) before `isNewPeer` is ever evaluated — so the announcement this fix was supposed to guarantee would, in practice, almost never fire. Fixed by tracking "have we announced this peer" in its own `_joinedPeers` Set, decoupled from `_conns`'s connection-object bookkeeping entirely, via a shared `_announceJoin(peerId)` helper used at all three join sites (hello, direct mesh connection, and `_connectToPeer`'s own initiating side).
+  4. Applying fix #3, the implementer (asked to double-check other `_conns.has()` usages while there) found a fourth bug in the same family: the non-hello branch's `if (!this._conns.has(conn.peer)) { this._conns.set(...) }` guard *skips* writing `events` into `_conns` entirely whenever the state connection already raced ahead and created an entry — leaving that peer's `events` slot permanently `null`, so `broadcastEvent`/`sendEvent` *to* them silently no-ops forever, even though messages *from* them work fine. The hello branch had the mirror-image bug (unconditional overwrite, which happened to be safe there only because of a real but easy-to-miss ordering guarantee specific to the anchor handshake). Fixed all five `_conns` write sites (state branch, hello branch, non-hello branch, `_connectToPeer`, `_openStateChannel`, plus `_joinAsClient`'s anchor connection) to go through one shared `_setConn(peerId, kind, conn)` helper that always merges, never overwrites or skips.
