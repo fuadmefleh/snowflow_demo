@@ -18,6 +18,22 @@ import Peer from "peerjs";
 
 const CONNECT_TIMEOUT_MS = 6000;
 
+/** Characters allowed in a private room code — excludes 0/O and 1/I/L, which read ambiguously out loud or in a small font. */
+const CODE_CHARS = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+const CODE_LENGTH = 5;
+const PRIVATE_PREFIX = "snowflow-priv-";
+/** Collisions are vanishingly unlikely (36-ish possibilities^5) — this bounds the retry loop, not a realistic ceiling. */
+const MAX_CODE_ATTEMPTS = 5;
+
+/** @returns {string} a short, human-typeable private room code. */
+export function randomCode() {
+    let s = "";
+    for (let i = 0; i < CODE_LENGTH; i++) {
+        s += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
+    }
+    return s;
+}
+
 export class PeerRoom {
     constructor(opts) {
         opts = opts || {};
@@ -82,10 +98,13 @@ export class PeerRoom {
     }
 
     /**
-     * Try to become the anchor of `roomId`. If the id is taken, join as a
-     * client instead. Returns "anchored", "joined", or "full"/"unreachable".
+     * Attempt to claim `roomId` as this peer's own anchor id. Returns
+     * "anchored" | "taken" | "unreachable" — never auto-joins on "taken",
+     * unlike `_tryAnchor` below, so a caller that must NOT accidentally join
+     * a stranger's room on an id collision (private room creation) can
+     * retry with a different id instead of ending up in the wrong room.
      */
-    async _tryAnchor(roomId) {
+    async _claimAnchor(roomId) {
         let peer;
         try {
             peer = new Peer(roomId);
@@ -112,9 +131,63 @@ export class PeerRoom {
         }
 
         peer.destroy();
-        if (claimed !== "taken") return "unreachable";
+        return claimed === "taken" ? "taken" : "unreachable";
+    }
 
+    /**
+     * Try to become the anchor of `roomId`. If the id is taken, join as a
+     * client instead — the public-room slot search wants exactly this
+     * "whoever's there is fine" behavior. Returns "anchored", "joined", or
+     * "full"/"unreachable"/"no-broker".
+     */
+    async _tryAnchor(roomId) {
+        const claim = await this._claimAnchor(roomId);
+        if (claim !== "taken") return claim;
         return this._joinAsClient(roomId);
+    }
+
+    /**
+     * Create a new private room under a fresh, short, human-typeable code.
+     * Unlike the public slot search, a code collision must never silently
+     * join whatever stranger's room already holds that code — so this
+     * claims anchor identity directly (`_claimAnchor`, not `_tryAnchor`)
+     * and just picks a different code on "taken" instead of joining.
+     * @returns {Promise<string>} the claimed code
+     */
+    async createPrivateRoom() {
+        for (let attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt++) {
+            const code = randomCode();
+            const claim = await this._claimAnchor(PRIVATE_PREFIX + code);
+            if (claim === "anchored") {
+                this.roomId = PRIVATE_PREFIX + code;
+                this.isAnchor = true;
+                return code;
+            }
+            if (claim === "unreachable") throw new Error("unreachable");
+            // "taken" — vanishingly unlikely, but try a fresh code rather
+            // than give up on the first collision.
+        }
+        throw new Error("create-failed");
+    }
+
+    /**
+     * Join an existing private room by its code. Never attempts to claim
+     * the id as anchor — the room's role split (one creator, N joiners) is
+     * already decided by the time a code exists to type in.
+     * @param {string} code
+     * @returns {Promise<void>}
+     */
+    async joinPrivateRoom(code) {
+        const roomId = PRIVATE_PREFIX + String(code).trim().toUpperCase();
+        const outcome = await this._joinAsClient(roomId);
+        if (outcome === "joined") {
+            this.roomId = roomId;
+            this.isAnchor = false;
+            return;
+        }
+        if (outcome === "full") throw new Error("full");
+        if (outcome === "no-broker") throw new Error("unreachable");
+        throw new Error("not-found"); // "unreachable" from _joinAsClient's later, anchor-specific checks
     }
 
     /** Join an existing room by connecting to its anchor and requesting the member list. */
@@ -123,7 +196,7 @@ export class PeerRoom {
         try {
             peer = new Peer();
         } catch {
-            return "unreachable";
+            return "no-broker";
         }
 
         const opened = await new Promise((resolve) => {
@@ -131,7 +204,7 @@ export class PeerRoom {
             peer.once("open", () => { clearTimeout(timer); resolve(true); });
             peer.once("error", () => { clearTimeout(timer); resolve(false); });
         });
-        if (!opened) { peer.destroy(); return "unreachable"; }
+        if (!opened) { peer.destroy(); return "no-broker"; }
 
         this.peer = peer;
         this._wireIncoming();
