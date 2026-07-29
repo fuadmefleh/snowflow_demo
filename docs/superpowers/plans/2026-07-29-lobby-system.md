@@ -1505,6 +1505,318 @@ git add src/net/peerRoom.js
 git commit -m "Close _maybeBecomeAnchor's ghost-anchor path, found during Step 10's re-review"
 ```
 
+### Fix round 3: final whole-branch review findings
+
+The final review (after all 5 tasks and both prior fix rounds) traced the full lobby → enterGame → leave → enterGame-again cycle end to end and found four Important, cross-task issues no single task's scoped review could see — plus two cheap items worth doing in the same pass. All four Important findings share a root cause: every prior review looked at one task's diff; this is the first pass that read `enterGame`, `Lobby`, and `input.js` together as one system.
+
+- [ ] **Step 13: Reset stale input state on leave (`src/core/input.js`, `src/main.js`)**
+
+`initInput`'s listeners are permanent (Task 2) and `input.spellPressed` is cleared only by `endFrame()`, which only runs inside the render loop. So: leave to lobby (no render loop running), press a digit key for any reason — including typing part of a room code, since `2`-`9` are valid code characters — and `input.spellPressed` latches with nothing to clear it. The next `enterGame()`'s very first `spells.update()` call reads it and casts a spell nobody asked for, complete with camera shake, terrain deformation, and a broadcast to every peer in the new room.
+
+In `src/core/input.js`, add after `let _initialized = false;`:
+
+```js
+/**
+ * Clear all held/latched input state — called when leaving a room. Without
+ * this, a key held or a digit pressed while the lobby is showing (the
+ * `window` listeners `initInput` attaches are permanent, per the
+ * idempotency guard above) survives into the next `enterGame()`'s first
+ * frame: a stray `spellPressed` would cast a spell unprompted the instant
+ * the new session's render loop starts polling it. Also clears
+ * `onToggleOverlay` so F1 in the lobby is a no-op instead of toggling a
+ * disposed session's `Overlay`.
+ */
+export function resetInput() {
+    for (const k in keys) keys[k] = false;
+    input.moveX = 0;
+    input.moveZ = 0;
+    input.moving = false;
+    input.lookX = 0;
+    input.lookY = 0;
+    input.zoomDelta = 0;
+    input.surf = false;
+    input.sprint = false;
+    input.spellPressed = 0;
+    input.spellHeld2 = false;
+    onToggleOverlay = null;
+}
+```
+
+In `src/main.js`, add `resetInput` to the existing import:
+
+```js
+import { initInput, pollInput, endFrame, input } from "./core/input.js";
+```
+
+becomes:
+
+```js
+import { initInput, pollInput, endFrame, input, resetInput } from "./core/input.js";
+```
+
+Then in `teardownCurrentSession()`, add the call — right after the `if (document.pointerLockElement) document.exitPointerLock();` line reads well:
+
+```js
+    if (document.pointerLockElement) document.exitPointerLock();
+    resetInput();
+    overlay.dispose();
+```
+
+- [ ] **Step 14: Guard against a stale session's abandoned `connect()` writing into the next session's UI (`src/main.js`)**
+
+`room.connect()` is deliberately not awaited, so leaving to the lobby mid-connect doesn't cancel it — it just runs until its own internal timeout (up to ~12s across the `_claimAnchor`/`_joinAsClient` chain) before the new `_disposed` guards (Steps 10/12) make it bail out with `Error("solo")`. That rejection still reaches the *old* session's `.catch`, which calls the *old* session's `showNetNote` closure against the shared `#net-note` element — which by then may be showing (or about to show) the *new* session's own note. A session generation counter makes any such stale callback a no-op.
+
+Add a module-scope counter near the `currentSession` declaration:
+
+```js
+let sessionGen = 0;
+```
+
+At the top of `enterGame(room)`, right after `const cleanups = [];`, capture this call's generation:
+
+```js
+    const cleanups = [];
+    const mySessionGen = ++sessionGen;
+```
+
+Change the `showNetNote` definition:
+
+```js
+    const netNote = document.getElementById("net-note");
+    const showNetNote = (text) => {
+        if (!netNote) return;
+        netNote.textContent = text;
+        netNote.classList.add("show");
+        setTimeout(() => netNote.classList.remove("show"), 4000);
+    };
+```
+
+to:
+
+```js
+    const netNote = document.getElementById("net-note");
+    const showNetNote = (text) => {
+        if (mySessionGen !== sessionGen) return; // a later enterGame() has already superseded this one
+        if (!netNote) return;
+        netNote.textContent = text;
+        netNote.classList.add("show");
+        setTimeout(() => {
+            if (mySessionGen !== sessionGen) return;
+            netNote.classList.remove("show");
+        }, 4000);
+    };
+```
+
+- [ ] **Step 15: Add the pre-game "multiplayer unavailable" state the spec requires (`src/ui/lobby.js`)**
+
+The design spec's Error handling section requires a pre-game "multiplayer unavailable — you can still play solo" state, detected the same way the in-game note already does (`!window.RTCPeerConnection`). No task in this plan was ever assigned this — Task 4 built the lobby before Task 5's `RTCPeerConnection` check existed, and Task 5's reviewer only looked at `main.js`. Without it, a browser without WebRTC lets a player click Create/Join, wait out the full timeout, and see a generic "try again" with no indication the whole feature is unavailable.
+
+In the `Lobby` constructor, after the existing listener wiring (after the `startBtn` click handler, still inside the constructor body), add:
+
+```js
+        /** Detected once; `!window.RTCPeerConnection` can't change over the page's lifetime. */
+        this._multiplayerAvailable = !!window.RTCPeerConnection;
+```
+
+Change `_reset()`:
+
+```js
+    _reset() {
+        this._busy = false;
+        this._pendingRoom?.dispose();
+        this._pendingRoom = null;
+        this._setStatus("");
+        this.actions.classList.remove("lobby-hidden");
+        this.codeDisplay.classList.remove("show");
+        this._setButtonsEnabled(true);
+        this.codeInput.value = "";
+    }
+```
+
+to:
+
+```js
+    _reset() {
+        this._busy = false;
+        this._pendingRoom?.dispose();
+        this._pendingRoom = null;
+        this.actions.classList.remove("lobby-hidden");
+        this.codeDisplay.classList.remove("show");
+        this.codeInput.value = "";
+        if (this._multiplayerAvailable) {
+            this._setStatus("");
+            this._setButtonsEnabled(true);
+        } else {
+            // Public play still works (it degrades to solo the same way it
+            // already does mid-game) — only the two paths that require a
+            // real connection are disabled.
+            this.publicBtn.disabled = false;
+            this.createBtn.disabled = true;
+            this.joinBtn.disabled = true;
+            this.codeInput.disabled = true;
+            this._setStatus("multiplayer unavailable — play public to continue solo");
+        }
+    }
+```
+
+And add a defensive early-return to both async handlers, in case anything ever re-enables the buttons without going through `_reset()`:
+
+```js
+    async _createPrivate() {
+        if (this._busy) return;
+```
+
+becomes:
+
+```js
+    async _createPrivate() {
+        if (this._busy || !this._multiplayerAvailable) return;
+```
+
+and identically for `_joinPrivate()`:
+
+```js
+    async _joinPrivate() {
+        if (this._busy) return;
+```
+
+becomes:
+
+```js
+    async _joinPrivate() {
+        if (this._busy || !this._multiplayerAvailable) return;
+```
+
+- [ ] **Step 16: Apply `showTerrain`/`showWake` eagerly at subscribe time (`src/main.js`)**
+
+`resolutionScale` (`applyScale()`) and `showCharacter` (applied inside `Character`'s own constructor) are already applied immediately when `enterGame` subscribes to them — `showTerrain` and `showWake` were not, so toggling either off, leaving to the lobby, and re-entering shows them on again in the new session while the new overlay's checkbox still reads "off" (and the first click just re-sets the same value, which `settings.js`'s `set()` silently no-ops on, so the user has to click twice to resync).
+
+Change:
+
+```js
+    await terrain.build();
+    cleanups.push(onChange("showTerrain", (v) => (terrain.mesh.isVisible = v)));
+```
+
+to:
+
+```js
+    await terrain.build();
+    terrain.mesh.isVisible = S.showTerrain;
+    cleanups.push(onChange("showTerrain", (v) => (terrain.mesh.isVisible = v)));
+```
+
+Change:
+
+```js
+    const wake = new SurfWake(scene, sky, shadows, character, spray, terrain);
+    cleanups.push(onChange("showWake", (v) => wake.setEnabled(v)));
+```
+
+to:
+
+```js
+    const wake = new SurfWake(scene, sky, shadows, character, spray, terrain);
+    wake.setEnabled(S.showWake);
+    cleanups.push(onChange("showWake", (v) => wake.setEnabled(v)));
+```
+
+- [ ] **Step 17: Two cheap fixes — stop the boot screen's grain layer animating forever, and dispose an abandoned room on early failure (`index.html`, `src/core/loading.js`, `src/main.js`)**
+
+`done()` no longer detaches `#boot` from the DOM (Step 9a), so its animated grain overlay (`#boot::after`, a full-viewport `mix-blend-mode: screen` layer with a 24s drift animation) keeps compositing for the entire session even though `.gone` sets `opacity: 0`. In a demo built around precise frame-time measurement, an invisible-but-still-animating compositor layer is the wrong default.
+
+In `index.html`, right after the existing `#boot.gone { opacity: 0; pointer-events: none; }` rule, add:
+
+```css
+    #boot.gone::after { animation: none; }
+```
+
+Separately, in `src/core/loading.js`, fix `hide()`'s docstring — it currently claims "no fade," but `#boot` carries a 900ms opacity transition (`index.html`'s `#boot` rule), so it visually cross-fades even though `pointer-events: none` (part of the same `.gone` class) applies instantly, which is what actually makes the lobby clickable right away. Change:
+
+```js
+/** Hide the boot screen immediately, no fade — used once, before the lobby is first shown. */
+export function hide() {
+    root?.classList.add("gone");
+}
+```
+
+to:
+
+```js
+/**
+ * Hide the boot screen — used once, before the lobby is first shown. The
+ * element still visually cross-fades (`#boot`'s own 900ms opacity
+ * transition), but `.gone` also sets `pointer-events: none` immediately, so
+ * the lobby underneath is clickable from the very first frame regardless.
+ */
+export function hide() {
+    root?.classList.add("gone");
+}
+```
+
+Finally, `enterGame`'s two early-failure paths never dispose the `room` they were handed — for a freshly created private room, that leaves its anchor id claimed on the public PeerJS broker, reachable by real strangers, for as long as the tab stays open on a now-dead page. Change:
+
+```js
+    try {
+        await engine.initAsync();
+    } catch (err) {
+        console.error(err);
+        loading.fail("WebGPU device initialisation failed.");
+        return;
+    }
+```
+
+to:
+
+```js
+    try {
+        await engine.initAsync();
+    } catch (err) {
+        console.error(err);
+        loading.fail("WebGPU device initialisation failed.");
+        room.dispose();
+        return;
+    }
+```
+
+And change:
+
+```js
+const lobby = new Lobby({
+    onEnter: (room) => {
+        enterGame(room).catch((err) => {
+            console.error(err);
+            loading.fail("Startup failed — see console.");
+        });
+    },
+});
+```
+
+to:
+
+```js
+const lobby = new Lobby({
+    onEnter: (room) => {
+        enterGame(room).catch((err) => {
+            console.error(err);
+            loading.fail("Startup failed — see console.");
+            room.dispose();
+        });
+    },
+});
+```
+
+(This outer `.catch` covers any throw from anywhere later in `enterGame` — the `initAsync` catch needs its own explicit `room.dispose()` because it `return`s rather than throwing, so the outer `.catch` never sees that particular failure.)
+
+- [ ] **Step 18: Verify and commit**
+
+Run: `npm run build`, `npx vitest run` (still 49/49 — none of Steps 13-17 touch anything under test). Re-trace: confirm `resetInput()` genuinely zeroes every field `spells.update()`/`character.update()` read off `input`; confirm `mySessionGen` is captured before any `await` in `enterGame` (so it reflects *this* call, not a value some other concurrent call already bumped); confirm `Lobby`'s `_multiplayerAvailable` is read-only after construction (never reassigned) so the disabled state can't accidentally flip mid-session; confirm both new `room.dispose()` calls are reachable exactly on the failure paths described, not on the success path.
+
+```bash
+git add src/core/input.js src/main.js src/ui/lobby.js src/core/loading.js index.html
+git commit -m "Fix stray input bleed, stale net-note, missing offline lobby state, and settings desync on room re-entry"
+```
+
 ---
 
 ## Self-Review Notes
@@ -1520,3 +1832,12 @@ git commit -m "Close _maybeBecomeAnchor's ghost-anchor path, found during Step 1
   3. **(Important)** `Overlay` (the F1 settings panel) had no `dispose()` — every room switch left the previous session's full settings-panel DOM subtree (and, transitively, its disposed scene's object graph) in the document forever. Fixed by adding `Overlay.dispose()` and wiring it into `teardownCurrentSession()`.
   4. **(Important)** Leaving to the lobby while a `room.connect()` attempt was still in flight (non-awaited, can take up to ~30s) could let that attempt succeed *after* `room.dispose()` already ran, producing a live anchor or mesh member nobody would ever destroy — a "ghost" other real players' browsers could connect to. Fixed with a `_disposed` flag in `PeerRoom`, checked at every point between an await and the next `this.peer` assignment.
 - **Fix round 2 (2026-07-29):** re-reviewing round 1's `_disposed` fix, the re-reviewer found a fifth instance of the same ghost-anchor shape in `_maybeBecomeAnchor` (pre-existing anchor-failover logic, untouched by round 1) — and a more dangerous one, since `dispose()`'s own connection-close loop can trigger it *synchronously*, inside `dispose()` itself, before it returns. Judged worth fixing immediately rather than deferring to the ledger: it directly undermines the exact property round 1 was built to guarantee, in the exact "leave to lobby" scenario this task exists to support, and the fix is one line plus one matching guard inside an existing callback — see Step 12.
+- **Final whole-branch review, fix round 3 (2026-07-29):** with all five tasks and two Task-5 fix rounds individually clean, the final review read `enterGame`, `Lobby`, and `input.js` together as one system for the first time and found four Important, genuinely cross-task issues — each one invisible from any single task's own diff — plus two cheap items worth bundling in. All six fixed directly in the plan (Steps 13-17) and then applied:
+  1. **(Important)** `initInput`'s listeners are permanent (Task 2) and nothing ever cleared latched key/spell state on leave — a digit pressed while the lobby was showing (including while typing a room code) would cast a spell, unprompted, on the very first frame of the next room. Fixed with a new `resetInput()`, called from `teardownCurrentSession()`.
+  2. **(Important)** An abandoned, non-awaited `room.connect()` from a session the player already left could still resolve/reject up to ~12s later, writing a stale note into the *next* session's shared `#net-note` element — up to a 12-second window, not the "narrow, self-correcting" races the Task 5 ledger entries described (those were real, but this was a third, worse one they missed). Fixed with a session-generation counter.
+  3. **(Important)** The design spec's required pre-game "multiplayer unavailable — you can still play solo" state was never assigned to any task — Task 4 built the lobby before Task 5's `RTCPeerConnection` detection existed, and Task 5's reviewer only looked at `main.js`. A plan gap, not an implementation gap. Fixed by detecting it in `Lobby`'s own constructor and disabling Create/Join (not Play Public, which already degrades to solo).
+  4. **(Important)** `showTerrain`/`showWake` were the only two `onChange`-subscribed settings never applied at subscribe time (unlike `resolutionScale`/`showCharacter`) — toggling either off, leaving, and re-entering silently desynced the new session's checkbox from the actual (reverted) visibility state. Fixed by applying both eagerly, matching the existing pattern.
+  5. **(Minor, bundled in)** The boot screen's animated grain layer kept compositing forever once `done()` stopped detaching `#boot` (round 1) — a live, invisible, full-viewport blend-mode layer is the wrong default for a frame-time-sensitive demo. One CSS line stops the animation once `.gone`.
+  6. **(Minor, bundled in)** Neither of `enterGame`'s two early-failure paths disposed the `room` they were handed — for a freshly created private room, that left its anchor id claimed on the public broker, reachable by strangers, for as long as a now-dead tab stayed open. Both paths now dispose it.
+  - **Explicitly not escalated, after forming an independent view (not just accepting the ledger's deferral):** the reviewer specifically re-examined "`joinPrivateRoom`'s user-typed code is unvalidated before use as a connection target" (deferred since Task 1) and concluded it's genuinely fine, not merely tolerated — the `snowflow-priv-` prefix is unconditionally applied so there's no namespace escape, and every downstream consumer already validates untrusted shapes (the anchor's `members` array, all `onEvent`/`onState` payloads). Left as-is.
+  - **Still deferred, unchanged:** the WebGPU engine dispose/recreate-on-second-entry risk remains the single largest unvalidated surface in this whole plan — explicitly named by the final reviewer as "the single most likely thing to actually be broken" the first time a real person tries a second room entry in a real browser. No implementer or reviewer in this plan has ever run any of this code in a browser.
