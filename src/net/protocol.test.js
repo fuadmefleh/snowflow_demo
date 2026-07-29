@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { MSG, clampBrush, clampMotion } from "./protocol.js";
+import { MSG, clampBrush, clampMotion, clampSpellPayload } from "./protocol.js";
 
 describe("MSG", () => {
     it("has one string constant per message type", () => {
@@ -58,5 +58,40 @@ describe("clampMotion", () => {
     it("returns null for a malformed payload", () => {
         expect(clampMotion({ ...valid, x: "nope" })).toBeNull();
         expect(clampMotion(null)).toBeNull();
+    });
+});
+
+describe("clampSpellPayload", () => {
+    it("renormalises Sweep's aim direction rather than trusting it", () => {
+        const out = clampSpellPayload(1, { ax: 6, az: 8 }); // not a unit vector
+        expect(out.ax).toBeCloseTo(0.6, 5);
+        expect(out.az).toBeCloseTo(0.8, 5);
+    });
+
+    it("accepts only the two valid Ribbon events", () => {
+        expect(clampSpellPayload(2, { event: "hold_start" })).toEqual({ event: "hold_start" });
+        expect(clampSpellPayload(2, { event: "release" })).toEqual({ event: "release" });
+        expect(clampSpellPayload(2, { event: "bogus" })).toBeNull();
+    });
+
+    it("clamps out-of-range Bloom/Crystallise world coordinates", () => {
+        const out = clampSpellPayload(3, { x: 99999, y: -99999, z: 5 });
+        expect(out.x).toBe(1000);
+        expect(out.y).toBe(-1000);
+        expect(out.z).toBe(5);
+        expect(clampSpellPayload(4, { x: 1, y: 2, z: 3 })).toEqual({ x: 1, y: 2, z: 3 });
+    });
+
+    it("returns an empty object for Vortex regardless of payload contents", () => {
+        expect(clampSpellPayload(5, { anything: "ignored" })).toEqual({});
+        expect(clampSpellPayload(5, {})).toEqual({});
+    });
+
+    it("returns null for an invalid key or a malformed payload", () => {
+        expect(clampSpellPayload(0, { x: 1, y: 1, z: 1 })).toBeNull();
+        expect(clampSpellPayload(6, {})).toBeNull();
+        expect(clampSpellPayload(1.5, {})).toBeNull();
+        expect(clampSpellPayload(1, null)).toBeNull();
+        expect(clampSpellPayload(3, { x: "nope", y: 1, z: 1 })).toBeNull();
     });
 });

@@ -6,7 +6,7 @@
  * sees a small callback surface and two methods to call once a frame.
  */
 
-import { MSG, clampBrush, clampMotion } from "./protocol.js";
+import { MSG, clampBrush, clampMotion, clampSpellPayload } from "./protocol.js";
 import { paletteForPeer } from "./palette.js";
 
 /** Outbound motion rate, Hz. Unreliable channel, so the next packet always supersedes a lost one. */
@@ -39,8 +39,9 @@ export class NetSync {
                 const brush = clampBrush(payload);
                 if (brush && this.onBrush) this.onBrush(peerId, brush);
             } else if (type === MSG.SPELL) {
-                if (payload && typeof payload.key === "number" && this.onSpell) {
-                    this.onSpell(peerId, payload.key, payload.params || {});
+                if (payload) {
+                    const params = clampSpellPayload(payload.key, payload.params);
+                    if (params && this.onSpell) this.onSpell(peerId, payload.key, params);
                 }
             }
         };

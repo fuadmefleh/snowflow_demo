@@ -90,3 +90,50 @@ export function clampMotion(state) {
         cax: state.cax, cay: state.cay, caz: state.caz,
     };
 }
+
+/**
+ * Bound on Bloom/Crystallise world-space impact coordinates, metres from
+ * origin. Generous relative to the ~870 m terrain radius, but not
+ * unbounded — a remote peer's `x`/`y`/`z` land directly in a `.trigger()`
+ * call otherwise (see `net/remotePlayers.js`), and an unbounded value there
+ * is exactly the kind of input a spell trigger was never built to receive.
+ */
+const SPELL_RANGE = 1000;
+
+/**
+ * Validate and clamp a spell-cast relay payload — added when Task 7 found
+ * that `onCast`'s params (world-space impact points, aim directions) were
+ * the one remote-sourced input reaching a `.trigger()` call with no
+ * validation at all, unlike brush calls and motion state.
+ * @param {number} key 1..5
+ * @param {any} payload
+ * @returns {object|null}
+ */
+export function clampSpellPayload(key, payload) {
+    if (typeof key !== "number" || key < 1 || key > 5 || !Number.isInteger(key)) return null;
+    if (!payload || typeof payload !== "object") return null;
+
+    if (key === 1) {
+        // Sweep: {ax, az} — a flat aim direction, renormalised rather than
+        // trusted, since a spoofed non-unit vector changes the spell's speed.
+        if (!isFiniteNum(payload.ax) || !isFiniteNum(payload.az)) return null;
+        const len = Math.hypot(payload.ax, payload.az) || 1;
+        return { ax: payload.ax / len, az: payload.az / len };
+    }
+    if (key === 2) {
+        // Ribbon: {event: "hold_start" | "release"}, nothing else valid.
+        if (payload.event !== "hold_start" && payload.event !== "release") return null;
+        return { event: payload.event };
+    }
+    if (key === 3 || key === 4) {
+        // Bloom / Crystallise: {x, y, z} world-space impact point.
+        if (!isFiniteNum(payload.x) || !isFiniteNum(payload.y) || !isFiniteNum(payload.z)) return null;
+        return {
+            x: clamp(payload.x, -SPELL_RANGE, SPELL_RANGE),
+            y: clamp(payload.y, -SPELL_RANGE, SPELL_RANGE),
+            z: clamp(payload.z, -SPELL_RANGE, SPELL_RANGE),
+        };
+    }
+    // key === 5, Vortex: no params; the caster's own synced position drives it.
+    return {};
+}
