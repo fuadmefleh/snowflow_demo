@@ -1087,6 +1087,11 @@ export class PeerRoom {
         if (!helloResult) return "unreachable";
         if (helloResult.type === "full") return "full";
         if (helloResult.type !== "welcome") return "unreachable";
+        // A malicious or buggy anchor's `members` isn't trusted structure —
+        // a non-array (e.g. a string, which `for...of` would iterate one
+        // character at a time as bogus peer ids) must not reach the connect
+        // loop below.
+        if (!Array.isArray(helloResult.members)) return "unreachable";
 
         this._setConn(anchorId, "events", anchorEvents);
         this._attachEvents(anchorId, anchorEvents);
@@ -1155,7 +1160,15 @@ export class PeerRoom {
             // an earlier bug here: it left two `data` listeners on the same
             // connection, so every later message fired `onEvent` twice.
             conn.once("data", (msg) => {
-                if (this.isAnchor && msg && msg.type === "hello") {
+                // Remote input, untrusted shape. A non-object first message
+                // (from a buggy or hostile peer) is dropped rather than
+                // dereferenced — note this is a `once` listener, so a
+                // malformed *first* message does leave this one connection
+                // permanently unhandled rather than retrying; that's an
+                // accepted, narrow trade-off for not crashing the receive
+                // path, not a full malformed-input recovery story.
+                if (!msg || typeof msg !== "object") return;
+                if (this.isAnchor && msg.type === "hello") {
                     if (this._conns.size >= this.maxPeers) {
                         conn.send({ type: "full" });
                         return;
@@ -1220,7 +1233,8 @@ export class PeerRoom {
 
     _attachEvents(peerId, conn) {
         conn.on("data", (msg) => {
-            if (msg && msg.type === "hello") return; // handled in _wireIncoming for the anchor
+            if (!msg || typeof msg !== "object") return; // untrusted shape, not a `once` listener so this is safe to just ignore
+            if (msg.type === "hello") return; // handled in _wireIncoming for the anchor
             if (this.onEvent) this.onEvent(peerId, msg.type, msg.payload);
         });
         conn.on("close", () => this._handlePeerLeft(peerId));
@@ -1472,10 +1486,11 @@ git commit -m "Add NetSync: relay local state, dispatch remote state"
 **Interfaces:**
 - Consumes: `Character` (Task 4's options param), `Figure`'s public fields (read-only, unmodified), `Sweep`/`Ribbon`/`Bloom`/`Crystallize`/`Vortex` (unmodified — same constructor contract `new Spell(ctx)` and `.trigger(...)`/`.update(dt)`/`.cancel()` as `SpellSystem` already uses), `lerpSnapshot` (Task 3), `paletteForPeer` output (Task 2).
 - Produces: `class RemotePlayer` and `class RemotePlayerManager` with:
-  - `new RemotePlayerManager(scene, terrain, sky, shadows, spray, sharedSpellPools, maxShadowCasters = 4)` where `sharedSpellPools = {water, crystals, lights}` (the local `SpellSystem`'s `water`/`crystals`/`lights` instances — pools are shared across every caster in the room, local and remote alike, matching the existing single-player VFX budget rather than growing it per player).
+  - `new RemotePlayerManager(scene, terrain, sky, shadows, depthPass, spray, sharedSpellPools, maxShadowCasters = 4)` where `sharedSpellPools = {water, crystals, lights}` (the local `SpellSystem`'s `water`/`crystals`/`lights` instances — pools are shared across every caster in the room, local and remote alike, matching the existing single-player VFX budget rather than growing it per player).
   - `spawn(peerId, palette)`, `despawn(peerId)`.
   - `applyMotion(peerId, snapshot)`, `applyBrush 是 not needed here` — brush replay is stateless and handled directly in Task 9's wiring, not through this manager.
   - `applySpell(peerId, key, params)`.
+  - Both `applyMotion` and `applySpell` lazily `spawn()` an unrecognised `peerId` before delivering — this is what lets a player who timed out (see `TIMEOUT` below) and was despawned come back the moment they're heard from again, using the same deterministic `paletteForPeer(peerId)` they had before. Without this, a backgrounded browser tab (which most browsers throttle `requestAnimationFrame` in, meaning outbound motion sends can stop within `TIMEOUT` seconds even though the tab is still open) permanently erases that player from every other peer's world for the rest of the session.
   - `update(dt)` — advances every remote player's pose (interpolated) and spell VFX; must run **before** `terrain.update()` in the frame loop, same ordering constraint as the local `spells.update()`.
   - `sync(cameraPos)` — pushes render uniforms; run alongside the local `figure.sync(cameraPos)`.
   - `dispose()`.
@@ -1510,6 +1525,7 @@ import { Bloom } from "../spells/bloom.js";
 import { Crystallize } from "../spells/crystallize.js";
 import { Vortex } from "../spells/vortex.js";
 import { lerpSnapshot } from "./interp.js";
+import { paletteForPeer } from "./palette.js";
 
 /** Seconds of deliberate render delay, so there is always a snapshot on each side to interpolate between. */
 const INTERP_DELAY = 0.10;
@@ -1566,12 +1582,36 @@ function makeFakeRig(controller) {
     };
 }
 
+/**
+ * A deform sink that discards every brush.
+ *
+ * A remote player's own spell simulation (`Sweep`/`Bloom`/etc., instantiated
+ * below) writes brushes purely as a *side effect* of animating the visual
+ * water/ice geometry — the terrain marks those brushes would produce are
+ * ALREADY being written by the *caster's* relayed brush events (see
+ * `NetSync.wrapDeform` and `main.js`'s `net.onBrush`), which every peer
+ * replays into the real `terrain.deform`. If this context also wrote to the
+ * real field, every spell's crater/trench would be stamped twice on every
+ * receiving peer — once from the relayed event, once from this local replay
+ * — at roughly double depth and at a slightly different (interpolated,
+ * re-randomised) position than the caster's own. This sink is what keeps
+ * that from happening: the remote spell simulation still runs, still looks
+ * right, and simply never touches the shared terrain state a second time.
+ */
+const NULL_DEFORM = { brush() {} };
+
 class RemotePlayer {
-    constructor(scene, terrain, sky, shadows, spray, pools, palette, castsShadows) {
+    constructor(scene, terrain, sky, shadows, depthPass, spray, pools, palette, castsShadows) {
         this.controller = makeShadowController();
         this.character = new Character(scene, terrain, sky, shadows, this.controller, {
             palette, castsShadows,
         });
+        // Depth prepass feeds TAA reprojection, DOF, light shafts and SSR —
+        // registered unconditionally (not capped like shadow casting; it's
+        // far cheaper, matching what the local player's own Character always
+        // gets) so remote avatars don't ghost/smear/wrong-blur under those
+        // passes the way an unregistered mesh would.
+        this.character.registerPrepass(depthPass);
         this.fakeRig = makeFakeRig(this.controller);
 
         this.ctx = {
@@ -1579,7 +1619,7 @@ class RemotePlayer {
             figure: this.character.figure,
             rig: this.fakeRig,
             terrain,
-            deform: terrain.deform,
+            deform: NULL_DEFORM,
             spray,
             water: pools.water,
             crystals: pools.crystals,
@@ -1694,11 +1734,12 @@ class RemotePlayer {
 }
 
 export class RemotePlayerManager {
-    constructor(scene, terrain, sky, shadows, spray, pools, maxShadowCasters) {
+    constructor(scene, terrain, sky, shadows, depthPass, spray, pools, maxShadowCasters) {
         this.scene = scene;
         this.terrain = terrain;
         this.sky = sky;
         this.shadows = shadows;
+        this.depthPass = depthPass;
         this.spray = spray;
         this.pools = pools;
         this.maxShadowCasters = maxShadowCasters || 4;
@@ -1710,7 +1751,7 @@ export class RemotePlayerManager {
         if (this.players.has(peerId)) return;
         const castsShadows = this.players.size < this.maxShadowCasters;
         const rp = new RemotePlayer(
-            this.scene, this.terrain, this.sky, this.shadows, this.spray,
+            this.scene, this.terrain, this.sky, this.shadows, this.depthPass, this.spray,
             this.pools, palette, castsShadows
         );
         this.players.set(peerId, rp);
@@ -1723,14 +1764,27 @@ export class RemotePlayerManager {
         this.players.delete(peerId);
     }
 
+    /**
+     * A peer id this manager has never spawned (or has since despawned via
+     * `TIMEOUT`) is treated as a fresh join, not dropped — see the
+     * `applyMotion`/`applySpell` note in the Interfaces section above for
+     * why this matters: it's the self-healing half of a backgrounded tab's
+     * motion sends stalling out and this manager reaping them after
+     * `TIMEOUT` seconds of silence. `paletteForPeer` is a pure function of
+     * `peerId`, so the returning player gets the exact same tint back.
+     */
+    _ensureSpawned(peerId) {
+        if (!this.players.has(peerId)) this.spawn(peerId, paletteForPeer(peerId));
+    }
+
     applyMotion(peerId, snapshot) {
-        const rp = this.players.get(peerId);
-        if (rp) rp.applyMotion(snapshot);
+        this._ensureSpawned(peerId);
+        this.players.get(peerId).applyMotion(snapshot);
     }
 
     applySpell(peerId, key, params) {
-        const rp = this.players.get(peerId);
-        if (rp) rp.applySpell(key, params);
+        this._ensureSpawned(peerId);
+        this.players.get(peerId).applySpell(key, params);
     }
 
     /** Must run before `terrain.update()` — spells enqueue brushes here. */
@@ -1857,7 +1911,7 @@ to:
     spells.registerPrepass(depthPass);
 
     const remotePlayers = new RemotePlayerManager(
-        scene, terrain, sky, shadows, spray,
+        scene, terrain, sky, shadows, depthPass, spray,
         { water: spells.water, crystals: spells.crystals, lights: spells.lights },
         4
     );
@@ -2007,6 +2061,15 @@ to:
     // ------------------------------------------------------------ networking
     // Best-effort: no RTCPeerConnection, an unreachable broker, or every room
     // slot full all fall back to solo play, with a small transient note.
+    //
+    // Deliberately NOT awaited. `PeerRoom.connect()` can take up to
+    // `maxSlots * CONNECT_TIMEOUT_MS` (up to ~30s) to give up on an
+    // unreachable broker, and this networking block runs before the render
+    // loop starts — awaiting it here would leave the loading screen frozen
+    // for however long that takes, turning a documented, deliberate "fail
+    // silently into solo" posture into a broken-looking boot. The run loop
+    // starts immediately regardless; multiplayer attaches (or shows the
+    // solo-fallback note) whenever the connect attempt actually resolves.
     const netNote = document.getElementById("net-note");
     const showNetNote = (text) => {
         if (!netNote) return;
@@ -2017,19 +2080,24 @@ to:
     if (!window.RTCPeerConnection) {
         showNetNote("multiplayer unavailable in this browser · playing solo");
     } else {
-        try {
-            await room.connect();
-        } catch {
+        room.connect().then(() => {
+            // The spec calls out auto-joining a public room as something
+            // that must not happen silently — this is that acknowledgement,
+            // not just the failure-path notes below.
+            const n = room.memberIds.length + 1;
+            showNetNote(`multiplayer connected · ${n} player${n === 1 ? "" : "s"}`);
+        }).catch((err) => {
+            console.debug("[net] multiplayer unavailable:", err);
             showNetNote("multiplayer unreachable · playing solo");
-        }
+        });
     }
 ```
 
 - [ ] **Step 3: Manual verification**
 
-Run: `npm run dev`, open the page normally — with the network reachable, the note should not appear.
+Run: `npm run dev`, open the page normally — with the network reachable, expect the note "multiplayer connected · 1 player" to fade in briefly (by yourself in a fresh room, you're the only member yet). Open a second tab and the first tab's note should have already appeared before the second tab even loads — confirming the boot sequence isn't waiting on it.
 
-Simulate a failure: in devtools, go to the Network tab and block requests to `*.peerjs.com` (or use "Offline" mode briefly during page load), then reload. Expected: the note "multiplayer unreachable · playing solo" fades in near the bottom of the screen for 4 seconds, and the demo otherwise runs normally in solo mode (character still moves, spells still cast, terrain still deforms locally).
+Simulate a failure: in devtools, go to the Network tab and block requests to `*.peerjs.com` (or use "Offline" mode briefly during page load), then reload. Expected: the render loop starts immediately (no frozen loading screen), and shortly after, the note "multiplayer unreachable · playing solo" fades in near the bottom of the screen for 4 seconds; the demo otherwise runs normally in solo mode (character still moves, spells still cast, terrain still deforms locally).
 
 - [ ] **Step 4: Commit**
 
@@ -2096,3 +2164,13 @@ git commit -m "Add ?peers=N dev flag to auto-open multiple local windows"
   2. While fixing #1, found the non-hello branch never fired `onPeerJoined` — meaning in a 3+ member room, a non-anchor member would never learn about (and never spawn an avatar for) a peer who connected directly to it rather than to the anchor. A 2-person room can't exercise this path, which is why it survived the original design; Task 6's manual verification now includes a third tab specifically to catch it.
   3. The task reviewer then caught a subtler problem with fix #2's own `isNewPeer = !this._conns.has(conn.peer)` check: `_conns` also gets populated by the *separate*, unconditional "state" connection handler, which typically completes (racing ahead of the gameplay-driven first "events" message) before `isNewPeer` is ever evaluated — so the announcement this fix was supposed to guarantee would, in practice, almost never fire. Fixed by tracking "have we announced this peer" in its own `_joinedPeers` Set, decoupled from `_conns`'s connection-object bookkeeping entirely, via a shared `_announceJoin(peerId)` helper used at all three join sites (hello, direct mesh connection, and `_connectToPeer`'s own initiating side).
   4. Applying fix #3, the implementer (asked to double-check other `_conns.has()` usages while there) found a fourth bug in the same family: the non-hello branch's `if (!this._conns.has(conn.peer)) { this._conns.set(...) }` guard *skips* writing `events` into `_conns` entirely whenever the state connection already raced ahead and created an entry — leaving that peer's `events` slot permanently `null`, so `broadcastEvent`/`sendEvent` *to* them silently no-ops forever, even though messages *from* them work fine. The hello branch had the mirror-image bug (unconditional overwrite, which happened to be safe there only because of a real but easy-to-miss ordering guarantee specific to the anchor handshake). Fixed all five `_conns` write sites (state branch, hello branch, non-hello branch, `_connectToPeer`, `_openStateChannel`, plus `_joinAsClient`'s anchor connection) to go through one shared `_setConn(peerId, kind, conn)` helper that always merges, never overwrites or skips.
+- **Task 7 mid-task fix (2026-07-29):** the implementer found that spell-cast relay params (world-space impact points, aim directions) reached a `.trigger()` call with no validation at all, unlike brush calls and motion state — a real gap against this plan's own Global Constraint. Added `clampSpellPayload` to `protocol.js` (with tests) and wired it into `NetSync`'s `onEvent` dispatch.
+- **Task 8 fix round (2026-07-29):** the task reviewer found `controller.speed01` was never populated from the network snapshot (not carried by the protocol, never derived), so `Figure.update()`'s surf-mode pitch/crouch read a permanent zero for every remote player. Fixed by deriving it from `snap.speed` the same way `CharacterController` itself does.
+- **Final whole-branch review fixes (2026-07-29):** after all 11 tasks passed their individual reviews, a final review across the whole diff found two Critical and several Important cross-task issues no single task's scoped review could see. All were fixed directly in the plan (Tasks 6, 8, 9) and then applied:
+  1. **(Critical) A backgrounded browser tab permanently erased that player from every other peer's world.** Most browsers throttle `requestAnimationFrame` in hidden tabs, which can stall `NetSync.maybeSendMotion`'s outbound sends past `RemotePlayer`'s 5-second `TIMEOUT`; the peer would then be despawned with no path back, since `PeerRoom._announceJoin` only ever fires `onPeerJoined` once per peer id, and `RemotePlayerManager.applyMotion`/`applySpell` silently no-opped for an unrecognised `peerId`. Fixed in `RemotePlayerManager` (not `PeerRoom`, which owns a different concern): `applyMotion`/`applySpell` now lazily `spawn()` an unrecognised peer via a shared `_ensureSpawned` helper, using the same deterministic `paletteForPeer(peerId)` — so a returning player just reappears the moment they're heard from again.
+  2. **(Critical) `await room.connect()` sat before the render loop started**, so an unreachable PeerJS broker (a real, spec-acknowledged risk — it's a third-party dependency outside this project's control) could freeze the loading screen for up to `maxSlots * CONNECT_TIMEOUT_MS` (~30s) on a demo whose whole point is "fails silently into solo." Fixed by not awaiting it: `room.connect()` is now fire-and-forget with `.then()`/`.catch()`, so the render loop always starts immediately regardless of networking outcome.
+  3. **(Important) Every spell's terrain deformation was stamped twice on every receiving peer.** The caster's own brush calls are already relayed and replayed by every peer (including the caster), but `RemotePlayer`'s spell-module instances were *also* writing to the real `terrain.deform` as a side effect of animating their local visual copy of the same spell — contradicting the module's own docstring, which explicitly says terrain marks are not reconstructed remotely. Fixed by giving `RemotePlayer.ctx` a `NULL_DEFORM` sink (`{brush(){}}`) instead of the real field — the local visual simulation still runs and still looks right, it just never touches shared terrain state a second time.
+  4. **(Important) Remote avatars were never registered with the depth prepass**, which feeds TAA reprojection, DOF, light shafts and SSR — they'd have ghosted under TAA, blurred as background depth, and let light shafts pass through them. Fixed by threading `depthPass` into `RemotePlayerManager`/`RemotePlayer` and calling `character.registerPrepass(depthPass)` unconditionally for every remote player (not capped like shadow casting — prepass is far cheaper, matching what the local player's Character always gets regardless of any cap).
+  5. **(Important) `PeerRoom` validated brush/motion/spell payloads thoroughly but not its own room-control messages.** A hostile or buggy anchor's `helloResult.members` could be a non-array (crashing or misbehaving the connect loop that iterates it), and a non-object `data` message on either `_wireIncoming`'s or `_attachEvents`'s listeners would throw on unguarded `.type`/`.payload` access. Fixed with an `Array.isArray` guard on `members` and a `typeof msg !== "object"` guard before every `.type` dereference. (One accepted, narrow trade-off: `_wireIncoming`'s guard sits inside a `once("data", ...)` listener, so a malformed *first* message leaves that one connection permanently unhandled rather than retrying — chosen over more complex re-listening logic that couldn't be tested live either way; the goal was "don't crash," not "recover from every malformed packet.")
+  6. **(Important, partial) The spec explicitly says auto-joining one public room "is not something to build silently."** The implementation only ever surfaced *failure* states (unavailable/unreachable), never a success acknowledgement that you've joined a room with strangers. Fixed by showing a brief "multiplayer connected · N players" note on successful connect, reusing the existing solo-fallback note's UI pattern. (A `?solo=1` opt-out flag was recommended by the final reviewer as a further improvement but is not implemented — tracked as a future enhancement, not a spec requirement.)
+  - **Explicitly deferred, not part of this fix wave** (see the execution ledger for full reasoning): `MAX_BRUSHES=96`'s shared per-frame budget across every peer's relayed brushes was never profiled against real multi-peer load (the spec asked for this to be profiled *during* implementation, which in practice means during real live testing — not available in this environment); several Minor findings (anchor re-failover working at most once, a small per-brush-call allocation in `wrapDeform`, `showCharacter` toggle not tracked for remote characters, some dead protocol constants, a coordinate-bound asymmetry between `clampSpellPayload` and `clampMotion`/`clampBrush`, `maxShadowCasters`'s `||` vs `??`, remote characters never calling `warmUp()`). None of these are correctness bugs; all are noted for whoever does the first real live test pass.
