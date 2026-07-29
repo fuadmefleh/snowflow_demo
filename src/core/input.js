@@ -20,6 +20,8 @@ export const input = {
 
     surf: false, // RMB held
     sprint: false, // shift
+    ascend: false, // Space, held
+    dive: false, // Ctrl, held
 
     /** @type {number} 0 = none, else 1..5 — set on keydown, cleared each frame */
     spellPressed: 0,
@@ -140,6 +142,8 @@ export function pollInput() {
     input.moveZ = z;
     input.moving = len > 0.001;
     input.sprint = !!(keys.ShiftLeft || keys.ShiftRight);
+    input.ascend = !!keys.Space;
+    input.dive = !!(keys.ControlLeft || keys.ControlRight);
 }
 
 /** Clear per-frame accumulators. Called at the very end of the frame. */
