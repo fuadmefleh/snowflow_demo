@@ -1,0 +1,151 @@
+// Deep-water colour Fresnel-mixed against the sky, sun glitter reusing the
+// same `snowGlints` the land maps use for ice/mica sparkle, and a foam band
+// at wave crests and island shorelines. No seafloor mesh exists, so "looking
+// down into the water" resolves to a flat deep-water colour rather than a
+// true refracted seabed — the same simplification the crystal/wake shaders
+// make about the surfaces behind them.
+
+#include<snowNoise>
+#include<snowShading>
+#include<snowSpellLights>
+#include<snowAtmosphere>
+#include<snowOceanSurface>
+
+varying vWorld: vec3f;
+varying vViewDist: f32;
+
+var skyLUT: texture_2d<f32>;
+var skyLUTSampler: sampler;
+var cascade0: texture_2d<f32>;
+var cascade0Sampler: sampler;
+var cascade1: texture_2d<f32>;
+var cascade1Sampler: sampler;
+var cascade2: texture_2d<f32>;
+var cascade2Sampler: sampler;
+
+uniform cameraPos: vec3f;
+uniform sunDir: vec3f;
+uniform sunRadiance: vec3f;
+uniform shR: array<vec4f, 9>;
+
+uniform cascadeMatrices: array<mat4x4f, 3>;
+uniform cascadeSplits: vec4f;
+uniform cascadeParams: array<vec4f, 3>;
+uniform shadowTexel: f32;
+uniform shadowSoftness: f32;
+uniform shadowBias: f32;
+
+uniform fogDensity: f32;
+uniform fogHeightFalloff: f32;
+uniform fogStart: f32;
+uniform aerialStrength: f32;
+uniform ambientIntensity: f32;
+uniform glintIntensity: f32;
+uniform glintGrazing: f32;
+
+uniform time: f32;
+uniform windAngle: f32;
+uniform waveAmp: f32;
+uniform waveSpeed: f32;
+
+uniform spellLightPos: array<vec4f, 4>;
+uniform spellLightCol: array<vec4f, 4>;
+uniform spellLightCount: f32;
+
+#include<snowShadowLookup>
+
+@fragment
+fn main(input: FragmentInputs) -> FragmentOutputs {
+    let world = input.vWorld;
+    let V = normalize(uniforms.cameraPos - world);
+    let L = uniforms.sunDir;
+
+    // Normal from a central difference of the same height function the mesh
+    // is displaced by — same reconstruction, so shading agrees with geometry.
+    let e = 0.6;
+    let hx = oceanSurfaceHeight(world.x + e, world.z, uniforms.time, uniforms.windAngle, uniforms.waveAmp, uniforms.waveSpeed)
+           - oceanSurfaceHeight(world.x - e, world.z, uniforms.time, uniforms.windAngle, uniforms.waveAmp, uniforms.waveSpeed);
+    let hz = oceanSurfaceHeight(world.x, world.z + e, uniforms.time, uniforms.windAngle, uniforms.waveAmp, uniforms.waveSpeed)
+           - oceanSurfaceHeight(world.x, world.z - e, uniforms.time, uniforms.windAngle, uniforms.waveAmp, uniforms.waveSpeed);
+    let N = normalize(vec3f(-hx / (2.0 * e), 1.0, -hz / (2.0 * e)));
+
+    let bump = oceanIslandBump(world.x, world.z);
+    let land = smoothstep(3.0, 0.5, bump); // 1 = open water, 0 = solid island
+
+    let NdotL = dot(N, L);
+    let NdotV = clamp(dot(N, V), 1e-4, 1.0);
+    let noiseRot = ign(input.position.xy) * 6.28318530718;
+    let shadow = sunShadow(world, N, input.vViewDist, noiseRot);
+
+    let sun = uniforms.sunRadiance;
+    const INV_PI: f32 = 0.31830988618;
+
+    // ---- island rock -------------------------------------------------------
+    // Reuses the land maps' sandstone-ish palette rather than a third rock
+    // material — islands are small and mostly seen from a distance or while
+    // standing on them, not a focal surface the way the beach/ground is.
+    let rockGrain = noise2(world.xz * 2.1) * 0.5 + 0.5;
+    let rockCol = mix(vec3f(0.28, 0.24, 0.18), vec3f(0.42, 0.36, 0.26), rockGrain);
+    let rockDiff = wrapDiffuse(NdotL, 0.2);
+    var rockColor = rockCol * INV_PI * sun * rockDiff * shadow;
+    rockColor += rockCol * INV_PI * shIrradiance(N, uniforms.shR) * uniforms.ambientIntensity;
+
+    // ---- deep water ---------------------------------------------------------
+    let deepWater = vec3f(0.015, 0.09, 0.11);
+    let diff = wrapDiffuse(NdotL, 0.35);
+    var waterColor = deepWater * INV_PI * sun * diff * shadow;
+    waterColor += deepWater * INV_PI * shIrradiance(N, uniforms.shR) * uniforms.ambientIntensity;
+
+    // A little of the transmitted-light glow the ice/wake materials use, so
+    // the water isn't flat where the sun sits behind a wave crest.
+    let through = backScatter(N, L, V, 0.4, 2.0, 1.0);
+    waterColor += sun * INV_PI * vec3f(0.1, 0.5, 0.55) * through * mix(0.3, 1.0, shadow);
+
+    let R = reflect(-V, N);
+    let skyRefl = textureSampleLevel(skyLUT, skyLUTSampler, dirToLatLong(R), 0.0).rgb;
+    let Fr = fresnelSchlickRough(NdotV, vec3f(0.02), 0.05);
+    waterColor += skyRefl * Fr * uniforms.ambientIntensity;
+
+    if (NdotL > 0.0) {
+        let H = normalize(V + L);
+        let D = distributionGGX(clamp(dot(N, H), 0.0, 1.0), 0.05);
+        let Vis = visSmithGGXCorrelated(NdotV, NdotL, 0.05);
+        let F = fresnelSchlick(clamp(dot(V, H), 0.0, 1.0), vec3f(0.02));
+        waterColor += sun * D * Vis * F * NdotL * shadow;
+    }
+
+    // ---- foam: wave crests and island shoreline -----------------------------
+    let crestFoam = smoothstep(0.55, 0.95, hx * hx + hz * hz);
+    let shoreFoam = smoothstep(0.5, 3.0, bump) * (1.0 - smoothstep(3.0, 5.5, bump));
+    let foam = clamp(crestFoam * 0.5 + shoreFoam, 0.0, 1.0);
+    let foamCol = vec3f(0.85, 0.90, 0.92) * INV_PI * sun * wrapDiffuse(NdotL, 0.5) * shadow
+                + vec3f(0.85, 0.90, 0.92) * INV_PI * shIrradiance(N, uniforms.shR) * uniforms.ambientIntensity;
+    waterColor = mix(waterColor, foamCol, foam);
+
+    var color = mix(rockColor, waterColor, land);
+
+    if (uniforms.spellLightCount > 0.5) {
+        color += spellLighting(
+            world, N, V, mix(rockCol, deepWater, land), 0.3,
+            0.6, 1.2,
+            uniforms.spellLightPos, uniforms.spellLightCol, uniforms.spellLightCount
+        );
+    }
+
+    if (uniforms.glintIntensity > 0.001 && land > 0.5) {
+        let ddxW = dpdx(world);
+        let ddyW = dpdy(world);
+        let footprint = max(length(vec2f(length(ddxW.xz), length(ddyW.xz))), 1e-4);
+        let g = snowGlints(world.xz, N, V, L, footprint, uniforms.glintIntensity, uniforms.glintGrazing);
+        color += sun * g * shadow * 0.7;
+    }
+
+    color = applyAerial(
+        color, uniforms.cameraPos, world, -V, L,
+        skyLUT, skyLUTSampler, sun,
+        uniforms.fogDensity, uniforms.fogHeightFalloff, uniforms.fogStart,
+        uniforms.aerialStrength
+    );
+
+    fragmentOutputs.color = vec4f(color, 1.0);
+}

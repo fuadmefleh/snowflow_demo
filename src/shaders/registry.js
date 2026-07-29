@@ -25,6 +25,7 @@ import waterLib from "./lib/water.wgsl?raw";
 import crystalLib from "./lib/crystal.wgsl?raw";
 import postCommonLib from "./lib/postCommon.wgsl?raw";
 import ridgeLib from "./lib/ridge.wgsl?raw";
+import oceanSurfaceLib from "./lib/oceanSurface.wgsl?raw";
 
 import heightBakeFrag from "./heightBake.fragment.wgsl?raw";
 import auxBakeFrag from "./auxBake.fragment.wgsl?raw";
@@ -66,6 +67,10 @@ import wakePrepassVert from "./wakePrepass.vertex.wgsl?raw";
 import wakePrepassFrag from "./wakePrepass.fragment.wgsl?raw";
 import crystalPrepassVert from "./crystalPrepass.vertex.wgsl?raw";
 
+import oceanVert from "./ocean.vertex.wgsl?raw";
+import oceanFrag from "./ocean.fragment.wgsl?raw";
+import oceanDepthVert from "./oceanDepth.vertex.wgsl?raw";
+import oceanPrepassVert from "./oceanPrepass.vertex.wgsl?raw";
 
 const INCLUDES = {
     snowNoise: noiseLib,
@@ -82,6 +87,7 @@ const INCLUDES = {
     snowCrystal: crystalLib,
     snowPostCommon: postCommonLib,
     snowRidge: ridgeLib,
+    snowOceanSurface: oceanSurfaceLib,
 };
 
 const SHADERS = {
@@ -129,6 +135,13 @@ const SHADERS = {
     wakePrepassVertexShader: wakePrepassVert,
     wakePrepassPixelShader: wakePrepassFrag,
     crystalPrepassVertexShader: crystalPrepassVert,
+
+    oceanVertexShader: oceanVert,
+    oceanPixelShader: oceanFrag,
+    oceanDepthVertexShader: oceanDepthVert,
+    oceanDepthPixelShader: depthFrag, // reuse terrainDepth's colourless fragment
+    oceanPrepassVertexShader: oceanPrepassVert,
+    oceanPrepassPixelShader: prepassFrag, // reuse the shared depth-prepass fragment
 };
 
 let registered = false;
