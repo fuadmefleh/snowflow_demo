@@ -47,7 +47,7 @@ Create `src/net/protocol.test.js`:
 
 ```js
 import { describe, it, expect } from "vitest";
-import { MSG, clampBrush, clampMotion } from "./protocol.js";
+import { MSG, clampBrush, clampMotion, clampSpellPayload } from "./protocol.js";
 
 describe("MSG", () => {
     it("has one string constant per message type", () => {
@@ -106,6 +106,41 @@ describe("clampMotion", () => {
     it("returns null for a malformed payload", () => {
         expect(clampMotion({ ...valid, x: "nope" })).toBeNull();
         expect(clampMotion(null)).toBeNull();
+    });
+});
+
+describe("clampSpellPayload", () => {
+    it("renormalises Sweep's aim direction rather than trusting it", () => {
+        const out = clampSpellPayload(1, { ax: 6, az: 8 }); // not a unit vector
+        expect(out.ax).toBeCloseTo(0.6, 5);
+        expect(out.az).toBeCloseTo(0.8, 5);
+    });
+
+    it("accepts only the two valid Ribbon events", () => {
+        expect(clampSpellPayload(2, { event: "hold_start" })).toEqual({ event: "hold_start" });
+        expect(clampSpellPayload(2, { event: "release" })).toEqual({ event: "release" });
+        expect(clampSpellPayload(2, { event: "bogus" })).toBeNull();
+    });
+
+    it("clamps out-of-range Bloom/Crystallise world coordinates", () => {
+        const out = clampSpellPayload(3, { x: 99999, y: -99999, z: 5 });
+        expect(out.x).toBe(1000);
+        expect(out.y).toBe(-1000);
+        expect(out.z).toBe(5);
+        expect(clampSpellPayload(4, { x: 1, y: 2, z: 3 })).toEqual({ x: 1, y: 2, z: 3 });
+    });
+
+    it("returns an empty object for Vortex regardless of payload contents", () => {
+        expect(clampSpellPayload(5, { anything: "ignored" })).toEqual({});
+        expect(clampSpellPayload(5, {})).toEqual({});
+    });
+
+    it("returns null for an invalid key or a malformed payload", () => {
+        expect(clampSpellPayload(0, { x: 1, y: 1, z: 1 })).toBeNull();
+        expect(clampSpellPayload(6, {})).toBeNull();
+        expect(clampSpellPayload(1.5, {})).toBeNull();
+        expect(clampSpellPayload(1, null)).toBeNull();
+        expect(clampSpellPayload(3, { x: "nope", y: 1, z: 1 })).toBeNull();
     });
 });
 ```
@@ -210,12 +245,59 @@ export function clampMotion(state) {
         cax: state.cax, cay: state.cay, caz: state.caz,
     };
 }
+
+/**
+ * Bound on Bloom/Crystallise world-space impact coordinates, metres from
+ * origin. Generous relative to the ~870 m terrain radius, but not
+ * unbounded — a remote peer's `x`/`y`/`z` land directly in a `.trigger()`
+ * call otherwise (see `net/remotePlayers.js`), and an unbounded value there
+ * is exactly the kind of input a spell trigger was never built to receive.
+ */
+const SPELL_RANGE = 1000;
+
+/**
+ * Validate and clamp a spell-cast relay payload — added when Task 7 found
+ * that `onCast`'s params (world-space impact points, aim directions) were
+ * the one remote-sourced input reaching a `.trigger()` call with no
+ * validation at all, unlike brush calls and motion state.
+ * @param {number} key 1..5
+ * @param {any} payload
+ * @returns {object|null}
+ */
+export function clampSpellPayload(key, payload) {
+    if (typeof key !== "number" || key < 1 || key > 5 || !Number.isInteger(key)) return null;
+    if (!payload || typeof payload !== "object") return null;
+
+    if (key === 1) {
+        // Sweep: {ax, az} — a flat aim direction, renormalised rather than
+        // trusted, since a spoofed non-unit vector changes the spell's speed.
+        if (!isFiniteNum(payload.ax) || !isFiniteNum(payload.az)) return null;
+        const len = Math.hypot(payload.ax, payload.az) || 1;
+        return { ax: payload.ax / len, az: payload.az / len };
+    }
+    if (key === 2) {
+        // Ribbon: {event: "hold_start" | "release"}, nothing else valid.
+        if (payload.event !== "hold_start" && payload.event !== "release") return null;
+        return { event: payload.event };
+    }
+    if (key === 3 || key === 4) {
+        // Bloom / Crystallise: {x, y, z} world-space impact point.
+        if (!isFiniteNum(payload.x) || !isFiniteNum(payload.y) || !isFiniteNum(payload.z)) return null;
+        return {
+            x: clamp(payload.x, -SPELL_RANGE, SPELL_RANGE),
+            y: clamp(payload.y, -SPELL_RANGE, SPELL_RANGE),
+            z: clamp(payload.z, -SPELL_RANGE, SPELL_RANGE),
+        };
+    }
+    // key === 5, Vortex: no params; the caster's own synced position drives it.
+    return {};
+}
 ```
 
 - [ ] **Step 4: Run tests to verify they pass**
 
 Run: `npx vitest run src/net/protocol.test.js`
-Expected: PASS (all 8 tests)
+Expected: PASS (all 12 tests)
 
 - [ ] **Step 5: Commit**
 
@@ -1272,7 +1354,7 @@ git commit -m "Add PeerRoom: serverless room bootstrap over PeerJS"
  * sees a small callback surface and two methods to call once a frame.
  */
 
-import { MSG, clampBrush, clampMotion } from "./protocol.js";
+import { MSG, clampBrush, clampMotion, clampSpellPayload } from "./protocol.js";
 import { paletteForPeer } from "./palette.js";
 
 /** Outbound motion rate, Hz. Unreliable channel, so the next packet always supersedes a lost one. */
@@ -1305,8 +1387,9 @@ export class NetSync {
                 const brush = clampBrush(payload);
                 if (brush && this.onBrush) this.onBrush(peerId, brush);
             } else if (type === MSG.SPELL) {
-                if (payload && typeof payload.key === "number" && this.onSpell) {
-                    this.onSpell(peerId, payload.key, payload.params || {});
+                if (payload) {
+                    const params = clampSpellPayload(payload.key, payload.params);
+                    if (params && this.onSpell) this.onSpell(peerId, payload.key, params);
                 }
             }
         };
