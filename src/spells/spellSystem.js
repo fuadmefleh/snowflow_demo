@@ -115,6 +115,14 @@ export class SpellSystem {
         this._time = 0;
         /** Console override for the Ribbon hold. */
         this.debugRibbon = false;
+
+        /**
+         * Fired once per discrete cast or hold-state transition, with the
+         * exact params the trigger used — the relay point for multiplayer.
+         * `null` in single-player; set by `net/sync.js` when connected.
+         * @type {((key: number, params: object) => void)|null}
+         */
+        this.onCast = null;
     }
 
     /**
@@ -224,8 +232,10 @@ export class SpellSystem {
             // Flat aim: the crescent runs along the ground, so a camera pointed
             // at the sky must not launch it into the air.
             const fl = Math.hypot(this.aim.x, this.aim.z) || 1;
-            this.sweep.trigger(this.aim.x / fl, this.aim.z / fl);
+            const ax = this.aim.x / fl, az = this.aim.z / fl;
+            this.sweep.trigger(ax, az);
             rig.addTrauma(0.12);
+            if (this.onCast) this.onCast(1, { ax, az });
             return;
         }
 
@@ -250,12 +260,14 @@ export class SpellSystem {
             );
             if (key === 3) this.bloom.trigger(_aim[0], _aim[1], _aim[2]);
             else this.crystallize.trigger(_aim[0], _aim[1], _aim[2]);
+            if (this.onCast) this.onCast(key, { x: _aim[0], y: _aim[1], z: _aim[2] });
             return;
         }
 
         if (key === 5) {
             this.vortex.trigger();
             rig.addTrauma(0.10);
+            if (this.onCast) this.onCast(5, {});
         }
     }
 
@@ -265,9 +277,11 @@ export class SpellSystem {
             if (!this.ribbon.held) {
                 this.ribbon.trigger();
                 this._lastCast = this._time;
+                if (this.onCast) this.onCast(2, { event: "hold_start" });
             }
         } else if (this.ribbon.held) {
             this.ribbon.release();
+            if (this.onCast) this.onCast(2, { event: "release" });
         }
     }
 
