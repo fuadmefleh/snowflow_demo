@@ -777,6 +777,7 @@ git commit -m "Add the Lobby UI module"
 
 **Files:**
 - Modify: `src/main.js`
+- Modify: `src/core/loading.js`, `src/ui/overlay.js`, `src/net/peerRoom.js` (Steps 9-10, added after this task's own review found gaps only visible once `main.js` actually made the boot sequence re-enterable — see those steps for why each file needed a small change)
 
 **Interfaces:**
 - Consumes: `Lobby` (Task 4), `PeerRoom`'s methods (Task 1), the `#leave-room` element (Task 3).
@@ -1134,10 +1135,329 @@ git commit -m "Wire the lobby into main.js: re-enterable boot, leave-to-lobby"
 
 ---
 
+### Fix round: boot-screen visibility and per-session cleanup gaps
+
+The task reviewer traced every module `enterGame` touches (not just `main.js` itself) and found four real gaps Steps 1-8 didn't cover — three of them because the *default* page-load path (show the lobby, wait for a click) was never exercised by the brief's own reasoning, which focused on the `?peers=N` path that skips the lobby entirely.
+
+- [ ] **Step 9: Fix boot-screen visibility, `loading.js`'s one-shot state, and `Overlay`'s missing cleanup**
+
+**9a. `src/core/loading.js` — the boot screen (`#boot`, z-index 100) is never hidden before the lobby (`#lobby`, z-index 90) is shown, and its state can't be shown a second time.**
+
+`loading.done()` only ever runs at the *end* of `enterGame()` — on the default page-load path, `enterGame()` hasn't run yet when `lobby.show()` is called, so `#boot` sits fully opaque over the lobby forever; the three buttons are rendered but neither visible nor clickable. Separately, `done()` physically removes `#boot` from the DOM 6 seconds after first use (`root?.remove()`), so even after fixing the first problem, a *second* `enterGame()` call would have no boot screen left to show progress on.
+
+Change:
+
+```js
+export async function done() {
+    await phase("ready", 1);
+    // Let the bar visibly land before the fade starts.
+    await new Promise((r) => setTimeout(r, 360));
+    root?.classList.add("gone");
+    hint?.classList.add("show");
+    setTimeout(() => {
+        root?.remove();
+        hint?.classList.remove("show");
+    }, 6000);
+}
+```
+
+to:
+
+```js
+export async function done() {
+    await phase("ready", 1);
+    // Let the bar visibly land before the fade starts.
+    await new Promise((r) => setTimeout(r, 360));
+    root?.classList.add("gone");
+    hint?.classList.add("show");
+    setTimeout(() => {
+        hint?.classList.remove("show");
+    }, 6000);
+}
+
+/** Hide the boot screen immediately, no fade — used once, before the lobby is first shown. */
+export function hide() {
+    root?.classList.add("gone");
+}
+
+/**
+ * Reset the boot screen to a fresh 0% state and show it again. Called at the
+ * start of every `enterGame()` — including the first, redundantly with
+ * `hide()` having just run, which is harmless — so a second or third room
+ * entry gets a real progress sequence instead of either nothing (if `done()`
+ * had physically removed the element, the old behavior) or a bar stuck at
+ * 100% from the previous session (if it merely stayed in the DOM unreset).
+ */
+export function reset() {
+    progress = 0;
+    if (bar) bar.style.width = "0%";
+    if (label) label.textContent = "initialising";
+    root?.classList.remove("gone");
+}
+```
+
+(`fail()` is unchanged — a WebGPU-unavailable or fatal startup failure stays a terminal, physically-removed state; it was never reachable more than once per page load before this task and still isn't.)
+
+**9b. `src/main.js` — call `loading.hide()` before the first `lobby.show()`, and `loading.reset()` at the start of every `enterGame()`.**
+
+In `enterGame(room)`, right after the `cleanups` array is declared and before `await loading.phase("creating device", 0.05);`, add:
+
+```js
+    loading.reset();
+```
+
+In the module-load entry point (added in Step 6), change:
+
+```js
+if (!navigator.gpu) {
+    loading.fail("WebGPU is not available in this browser.");
+} else {
+    // Dev convenience: `?peers=N` auto-opens N-1 more windows to this same
+```
+
+to:
+
+```js
+if (!navigator.gpu) {
+    loading.fail("WebGPU is not available in this browser.");
+} else {
+    loading.hide();
+    // Dev convenience: `?peers=N` auto-opens N-1 more windows to this same
+```
+
+**9c. `src/ui/overlay.js` — `Overlay` has no `dispose()`; every `enterGame()` call creates a new one that's never removed.**
+
+`Overlay`'s constructor appends a `<style>` to `document.head` and a `<div id="ov">` (holding every widget) to `document.body`; neither is ever removed. Leaving to the lobby and entering a new room leaves the previous session's full settings-panel DOM subtree in the document — duplicate `id="ov"` elements accumulate, and each retains references to that session's disposed `CameraRig`/`CharacterController` via `this.rig`/`this.character`, keeping the whole prior scene's object graph reachable.
+
+In the constructor, change:
+
+```js
+    constructor(refs) {
+        const style = document.createElement("style");
+        style.textContent = CSS;
+        document.head.appendChild(style);
+
+        const el = document.createElement("div");
+```
+
+to:
+
+```js
+    constructor(refs) {
+        const style = document.createElement("style");
+        style.textContent = CSS;
+        document.head.appendChild(style);
+        this._styleEl = style;
+
+        const el = document.createElement("div");
+```
+
+Then add a `dispose()` method to the class (placement doesn't matter — anywhere at the class's top level, e.g. right after the constructor):
+
+```js
+    /** Remove every DOM node this instance created. No other cleanup is needed — confirmed via grep that this file registers no `window`/`document` listeners, timers, or rAF loops of its own; its per-frame `update()` is driven externally by the render loop, which already stops before this runs. */
+    dispose() {
+        this.el.remove();
+        this._styleEl.remove();
+    }
+```
+
+**9d. `src/main.js` — wire `overlay.dispose()` and the `#hint` element into teardown.**
+
+Change the `currentSession = {...}` assignment at the end of `enterGame`:
+
+```js
+    currentSession = {
+        cleanups, engine, scene, room, remotePlayers,
+        stopRenderLoop: () => engine.stopRenderLoop(),
+    };
+```
+
+to:
+
+```js
+    currentSession = {
+        cleanups, engine, scene, room, remotePlayers, overlay,
+        stopRenderLoop: () => engine.stopRenderLoop(),
+    };
+```
+
+Change `teardownCurrentSession`:
+
+```js
+function teardownCurrentSession() {
+    if (!currentSession) return;
+    const { cleanups, engine, scene, room, remotePlayers, stopRenderLoop } = currentSession;
+    stopRenderLoop();
+    for (const fn of cleanups) fn();
+    if (document.pointerLockElement) document.exitPointerLock();
+    remotePlayers.dispose();
+    room.dispose();
+    scene.dispose();
+    engine.dispose();
+    globalThis.SNOWFLOW = undefined;
+    const leaveBtn = document.getElementById("leave-room");
+    if (leaveBtn) leaveBtn.classList.remove("show");
+    const netNote = document.getElementById("net-note");
+    if (netNote) netNote.classList.remove("show");
+    currentSession = null;
+}
+```
+
+to:
+
+```js
+function teardownCurrentSession() {
+    if (!currentSession) return;
+    const { cleanups, engine, scene, room, remotePlayers, overlay, stopRenderLoop } = currentSession;
+    stopRenderLoop();
+    for (const fn of cleanups) fn();
+    if (document.pointerLockElement) document.exitPointerLock();
+    overlay.dispose();
+    remotePlayers.dispose();
+    room.dispose();
+    scene.dispose();
+    engine.dispose();
+    globalThis.SNOWFLOW = undefined;
+    const leaveBtn = document.getElementById("leave-room");
+    if (leaveBtn) leaveBtn.classList.remove("show");
+    const netNote = document.getElementById("net-note");
+    if (netNote) netNote.classList.remove("show");
+    const hint = document.getElementById("hint");
+    if (hint) hint.classList.remove("show");
+    currentSession = null;
+}
+```
+
+(`#hint`'s own display cycle, from `loading.done()`, is a plain 6-second fade the user may or may not still be seeing when they leave — hiding it on teardown just prevents it lingering visibly over the lobby if they leave quickly.)
+
+- [ ] **Step 10: Fix a ghost-anchor risk when leaving mid-connect**
+
+**Why this belongs in `src/net/peerRoom.js`, a file from Task 1:** before this task, nothing ever disposed a `PeerRoom` while its `connect()`/`createPrivateRoom()`/`joinPrivateRoom()` call was still in flight — the room, once constructed, lived for the rest of the page's life. `enterGame`'s non-awaited `room.connect()` (Step 5) plus the new leave-to-lobby path (Step 6) together make that reachable for the first time: click "Play Public," then leave within the connect attempt's window (up to `maxSlots × CONNECT_TIMEOUT_MS`, around 30s worst case) and `room.dispose()` runs while `_claimAnchor`/`_joinAsClient` still has an in-flight `await`. `dispose()` only destroys whatever `this.peer` happens to be *at that moment* — if the claim/join succeeds *after* `dispose()` already ran, the newly-created `Peer` gets assigned to `this.peer` and wired up regardless, becoming a live anchor or mesh member nobody will ever destroy, one other real (unrelated) players' browsers could still connect to.
+
+In the constructor, add a disposed flag right after `this._joinedPeers = new Set();`:
+
+```js
+        this._disposed = false;
+```
+
+In `connect()`, add a check at the top of the loop body:
+
+```js
+    async connect() {
+        for (let slot = 0; slot < this.maxSlots; slot++) {
+            if (this._disposed) throw new Error("solo");
+            const roomId = this.roomPrefix + slot;
+```
+
+In `_claimAnchor`, add a guard right after the `claimed` promise resolves, before it's used:
+
+```js
+        const claimed = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(false), CONNECT_TIMEOUT_MS);
+            peer.once("open", () => {
+                clearTimeout(timer);
+                resolve(true);
+            });
+            peer.once("error", (err) => {
+                clearTimeout(timer);
+                resolve(err && err.type === "unavailable-id" ? "taken" : false);
+            });
+        });
+
+        if (this._disposed) {
+            peer.destroy();
+            return "unreachable";
+        }
+
+        if (claimed === true) {
+```
+
+(This replaces the existing `if (claimed === true) {` line with the disposed check plus that same line — nothing else in the method changes.)
+
+In `_joinAsClient`, add the equivalent guard right after its first await (own-peer-open) resolves, before `this.peer = peer` is ever reached:
+
+```js
+        const opened = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(false), CONNECT_TIMEOUT_MS);
+            peer.once("open", () => { clearTimeout(timer); resolve(true); });
+            peer.once("error", () => { clearTimeout(timer); resolve(false); });
+        });
+        if (this._disposed) { peer.destroy(); return "no-broker"; }
+        if (!opened) { peer.destroy(); return "no-broker"; }
+
+        this.peer = peer;
+        this._wireIncoming();
+```
+
+And, defensively, right after the later `helloResult` await resolves (by this point `this.peer` is already assigned, so `dispose()` will have already destroyed it if it ran during this window — this check just avoids proceeding to register handlers on an already-torn-down room rather than preventing a new ghost):
+
+```js
+        const helloResult = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(null), CONNECT_TIMEOUT_MS);
+            anchorEvents.once("open", () => {
+                anchorEvents.send({ type: "hello", from: peer.id });
+            });
+            anchorEvents.once("data", (msg) => {
+                clearTimeout(timer);
+                resolve(msg);
+            });
+            anchorEvents.once("error", () => { clearTimeout(timer); resolve(null); });
+        });
+
+        if (this._disposed) return "unreachable";
+        if (!helloResult) return "unreachable";
+```
+
+`dispose()` itself needs one change — set the flag first, before anything else:
+
+```js
+    dispose() {
+        for (const { events, state } of this._conns.values()) {
+            events && events.close();
+            state && state.close();
+        }
+        this._conns.clear();
+        if (this.peer) this.peer.destroy();
+    }
+```
+
+to:
+
+```js
+    dispose() {
+        this._disposed = true;
+        for (const { events, state } of this._conns.values()) {
+            events && events.close();
+            state && state.close();
+        }
+        this._conns.clear();
+        if (this.peer) this.peer.destroy();
+    }
+```
+
+`createPrivateRoom()`/`joinPrivateRoom()` need no direct changes — they inherit this protection entirely through `_claimAnchor`/`_joinAsClient`.
+
+- [ ] **Step 11: Verify and commit the fix round**
+
+Run: `npm run build`, `npx vitest run` (existing `peerRoom.test.js` suite — should stay 3/3 passing, unaffected). Re-trace: confirm `loading.hide()` runs before the very first `lobby.show()`/`lobby.playPublic()` call on every code path through the module-load entry point; confirm `loading.reset()` runs at the start of every `enterGame()` call including the first; confirm `overlay.dispose()` is called exactly once per `teardownCurrentSession()` run and never on an already-disposed `Overlay`; confirm every `_disposed` check in `peerRoom.js` sits between an `await` and the next line that would assign `this.peer` or proceed to wire up handlers, not after such a line.
+
+```bash
+git add src/main.js src/core/loading.js src/ui/overlay.js src/net/peerRoom.js
+git commit -m "Fix boot-screen visibility, per-session cleanup gaps, and a ghost-anchor risk on leave-mid-connect"
+```
+
+---
+
 ## Self-Review Notes
 
 - **Spec coverage:** lobby screen with three actions (Tasks 3, 4), public play unchanged (Task 5 Step 4-5), private rooms via short codes (Task 1), distinct not-found/full/create-failed/unreachable errors surfaced pre-entry (Tasks 1, 4), leave-to-lobby without reload (Tasks 3, 5) — all covered. Non-goals (room browser, URL links, passwords) confirmed absent from every task.
 - **Placeholder scan:** an earlier draft of Task 5 Step 5 left a stray thinking-out-loud fragment (a `Promise.resolve(...)` line that did nothing) with a note in Step 6 telling the implementer to delete it later — a confusing "write it wrong, fix it two steps later" pattern. Removed during self-review; Step 5's code block is now the direct, complete logic with nothing to delete afterward. No other placeholders found.
 - **Type consistency:** `PeerRoom.createPrivateRoom()`/`joinPrivateRoom()` error `.message` values (`"not-found"`, `"full"`, `"unreachable"`, `"create-failed"`) are consumed identically in `Lobby`'s `PRIVATE_ERROR_MESSAGES` map and its two `catch` blocks — verified consistent. `Lobby`'s `onEnter(room)` contract matches `main.js`'s `enterGame(room)` signature exactly.
 - **Cross-cutting risk:** Task 5 is the only task with a real, unverifiable-in-this-environment technical risk (WebGPU engine disposal/recreation) — flagged prominently in its own verification step rather than buried in a Minor note, since it's the one thing that could make the whole feature not work despite every other piece being individually correct.
-- **Scope:** deliberately avoids `src/ui/overlay.js` (parallel-session conflict) by using a standalone leave button instead of adding a menu item to the existing settings overlay — a scope-narrowing choice made during planning, not an oversight; noted in Global Constraints.
+- **Scope:** deliberately avoids `src/ui/overlay.js` (parallel-session conflict, live at planning time) by using a standalone leave button instead of adding a menu item to the existing settings overlay — a scope-narrowing choice made during planning, not an oversight; noted in Global Constraints. That parallel session's work merged before Task 5 executed, so the conflict no longer applies — but the design choice (standalone leave button, no menu item added to the settings overlay) stands on its own merits and wasn't revisited. Task 5's fix round did add one narrow, mechanical method to `overlay.js` (a `dispose()` — see Step 9c) once the file was no longer under active parallel modification; this is a cleanup addition, not new UI surface, and doesn't reopen the original scope decision.
+- **Task 5 fix round (2026-07-29):** the task reviewer, tracing every module `enterGame` touches rather than just `main.js`'s own diff, found four real gaps the brief's Steps 1-8 didn't cover — all four traceable to the same root cause: nothing in the original plan's reasoning ever exercised the *default* page-load path (show the lobby, wait for a click), since the `?peers=N` dev-flag path the brief's own examples lean on skips the lobby entirely via `playPublic()`. Fixed directly in the plan (Task 5 Steps 9-11) and then applied:
+  1. **(Critical)** `#boot` (z-index 100, fully opaque) was never hidden before `#lobby` (z-index 90) was shown on the default path — the app appeared permanently stuck on "initialising" with an invisible, unclickable lobby underneath. Fixed with new `loading.hide()`/`loading.reset()` functions, called at the right points in `main.js`.
+  2. **(Important)** `loading.done()` physically removed `#boot` from the DOM after its first use, so even after fixing #1, no *second* `enterGame()` call could show a loading sequence at all. Folded into the same `loading.js` fix — `done()` now only hides via class, never detaches.
+  3. **(Important)** `Overlay` (the F1 settings panel) had no `dispose()` — every room switch left the previous session's full settings-panel DOM subtree (and, transitively, its disposed scene's object graph) in the document forever. Fixed by adding `Overlay.dispose()` and wiring it into `teardownCurrentSession()`.
+  4. **(Important)** Leaving to the lobby while a `room.connect()` attempt was still in flight (non-awaited, can take up to ~30s) could let that attempt succeed *after* `room.dispose()` already ran, producing a live anchor or mesh member nobody would ever destroy — a "ghost" other real players' browsers could connect to. Fixed with a `_disposed` flag in `PeerRoom`, checked at every point between an await and the next `this.peer` assignment.
