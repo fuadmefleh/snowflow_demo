@@ -67,6 +67,8 @@ uniform wakeTime: f32;
 uniform wakeDebug: f32;
 /// 0 = snow map, 1 = sand map.
 uniform themeSand: f32;
+/// 0 = snow/sand map, 1 = water map.
+uniform themeWater: f32;
 
 uniform spellLightPos: array<vec4f, 4>;
 uniform spellLightCol: array<vec4f, 4>;
@@ -140,9 +142,12 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // Freshly displaced snow: brighter and rougher than the pack it came out
     // of. On the sand map this is a slumping wall of dust instead — warm,
     // matte, and rougher still.
-    let albedo = mix(vec3f(0.895, 0.920, 0.965), vec3f(0.78, 0.62, 0.42), uniforms.themeSand);
-    let roughness = mix(0.80, 0.88, uniforms.themeSand);
-    let f0 = mix(vec3f(0.026), vec3f(0.045), uniforms.themeSand);
+    let albedo = mix(
+        mix(vec3f(0.895, 0.920, 0.965), vec3f(0.78, 0.62, 0.42), uniforms.themeSand),
+        vec3f(0.85, 0.92, 0.93), uniforms.themeWater
+    );
+    let roughness = mix(mix(0.80, 0.88, uniforms.themeSand), 0.35, uniforms.themeWater);
+    let f0 = mix(mix(vec3f(0.026), vec3f(0.045), uniforms.themeSand), vec3f(0.02), uniforms.themeWater);
 
     // Thin at the lip, deep at the base. This is the gradient the whole read
     // rests on — see the note at the top.
@@ -265,7 +270,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     //     drift apart.
     let caveTint = mix(
         vec3f(1.0),
-        mix(vec3f(0.55, 0.72, 1.0), vec3f(0.58, 0.44, 0.32), uniforms.themeSand),
+        mix(mix(vec3f(0.55, 0.72, 1.0), vec3f(0.58, 0.44, 0.32), uniforms.themeSand), vec3f(0.5, 0.65, 0.7), uniforms.themeWater),
         (1.0 - occ) * 0.95
     );
     color *= occ * caveTint;
