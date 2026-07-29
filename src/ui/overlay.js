@@ -172,6 +172,7 @@ export class Overlay {
         this._mkNum(cam, "camArm", "arm / fov");
         this._mkNum(cam, "chrPos", "player");
         this._mkNum(cam, "chrMot", "speed / facing");
+        this._mkNum(cam, "breath", "breath");
 
         const pose = document.createElement("div");
         pose.className = "pose";
@@ -195,10 +196,24 @@ export class Overlay {
         mp.className = "presets";
         el.appendChild(mp);
         this.themeBtns = {};
-        for (const name of ["snow", "sand"]) {
+        for (const name of ["snow", "sand", "water"]) {
             const b = document.createElement("button");
             b.textContent = name;
             b.onclick = () => {
+                // Water uses a wholly different world object (`Ocean` vs.
+                // `Terrain`) constructed once at boot — switching into or out
+                // of it isn't a settings tweak, it's a reboot. Snow <-> sand
+                // both stay on `Terrain` and can still hot-swap.
+                const crossesWater = name === "water" || S.surfaceTheme === "water";
+                if (crossesWater && name !== S.surfaceTheme) {
+                    try {
+                        localStorage.setItem("snowflow.surfaceTheme", name);
+                    } catch {
+                        /* storage unavailable — the reload will just land back on snow */
+                    }
+                    location.reload();
+                    return;
+                }
                 applyTheme(name);
                 this._syncThemes();
                 this._syncWidgets();
@@ -449,9 +464,11 @@ export class Overlay {
                 c.speed.toFixed(2) + " m/s  " + wrapDeg(c.facing * RAD).toFixed(0) + "°" +
                 (c.surf > 0.01 ? "  surf " + c.surf.toFixed(2) : "")
             );
+            this._txt(r.breath, (c.breath * 100).toFixed(0) + "%");
         } else {
             this._txt(r.chrPos, "—");
             this._txt(r.chrMot, "—");
+            this._txt(r.breath, "—");
         }
 
         this._pose = this._poseScript();

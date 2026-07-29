@@ -54,20 +54,26 @@ export class Crystallize {
         this._seed = Math.random() * 1000;
         this.active = true;
 
-        // The glaze goes down immediately, under where the formation will be, so
-        // the ground has already changed material by the time the first prism is
-        // tall enough to see. Doing it as the crystals land instead leaves a
-        // beat where ice is standing on ordinary snow.
-        const f = this.ctx.deform;
-        f.brush(x, z, 1.55, 0.10, 0.16, 0.85, 1.0, Math.random() * Math.PI, 1.2, 0.85);
-        for (let i = 0; i < 3; i++) {
-            const a = Math.random() * Math.PI * 2;
-            const d = 1.1 + Math.random() * 1.3;
-            f.brush(
-                x + Math.cos(a) * d, z + Math.sin(a) * d,
-                0.55 + Math.random() * 0.5,
-                0.04, 0.10, 0.5, 0.75, a, 1.5, 1.0
-            );
+        if (S.surfaceTheme === "water") {
+            // Freeze: a standable ice patch on the water map, in place of the
+            // land maps' deform-buffer glaze.
+            this.ctx.icePatches.add(x, z, 2.6, 40);
+        } else {
+            // The glaze goes down immediately, under where the formation will be,
+            // so the ground has already changed material by the time the first
+            // prism is tall enough to see. Doing it as the crystals land instead
+            // leaves a beat where ice is standing on ordinary snow.
+            const f = this.ctx.deform;
+            f.brush(x, z, 1.55, 0.10, 0.16, 0.85, 1.0, Math.random() * Math.PI, 1.2, 0.85);
+            for (let i = 0; i < 3; i++) {
+                const a = Math.random() * Math.PI * 2;
+                const d = 1.1 + Math.random() * 1.3;
+                f.brush(
+                    x + Math.cos(a) * d, z + Math.sin(a) * d,
+                    0.55 + Math.random() * 0.5,
+                    0.04, 0.10, 0.5, 0.75, a, 1.5, 1.0
+                );
+            }
         }
     }
 
@@ -153,8 +159,9 @@ export class Crystallize {
             STAND + Math.random() * 8
         );
 
-        // A little snow pushed aside where each one broke the surface.
-        if ((i & 1) === 0) {
+        // A little snow pushed aside where each one broke the surface. Water-only
+        // there's no snow to push, and no deform buffer to push it in.
+        if ((i & 1) === 0 && S.surfaceTheme !== "water") {
             ctx.deform.brush(
                 x, z, radius * 3.2,
                 0.05, 0.09, 0.4, 0.9, ang, 1.2, 1.0

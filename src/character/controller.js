@@ -17,6 +17,7 @@ import { Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { Scalar } from "@babylonjs/core/Maths/math.scalar";
 import { input } from "../core/input.js";
 import { expDamp } from "../core/camera.js";
+import { S } from "../core/settings.js";
 
 const _wish = new Vector3();
 const _fwd = new Vector3();
@@ -34,6 +35,14 @@ const SURF_THRUST = 11.0;
 const SURF_DRAG = 0.42;
 const SURF_TURN = 2.35; // rad/s at full steer
 const SURF_GRIP = 7.5;
+
+const SWIM_SPEED = 4.2;
+const SWIM_ACCEL = 9.0;
+const SWIM_DECEL = 5.5;
+const BUOYANCY_RATE = 2.2;
+const BREATH_DEPLETE_SECONDS = 45;
+const BREATH_RECOVER_SECONDS = 3;
+const GASP_ASSIST = 6.0;
 
 /** Gait: metres of travel per full stride cycle, scaled by speed. */
 const STRIDE_BASE = 1.55;
@@ -57,6 +66,13 @@ export class CharacterController {
         /** 0 = walking, 1 = fully surfing. Eased. */
         this.surf = 0;
         this.surfActive = false;
+
+        /** True while over open water on the water map (as opposed to an island). */
+        this.inWater = false;
+        /** True while the camera-relevant position is below the local wave height. */
+        this.diving = false;
+        /** 0..1. No fail state — hitting 0 triggers a gentle forced ascent. */
+        this.breath = 1;
 
         /**
          * 0 = not casting, 1 = fully in the bending stance. Written by the spell
@@ -123,7 +139,10 @@ export class CharacterController {
         rig.getFlatForward(_fwd);
         rig.getFlatRight(_right);
 
+        this.inWater = S.surfaceTheme === "water" && !this.terrain.isLand(this.position.x, this.position.z);
+
         if (this.surf > 0.5) this._surfStep(h, rig);
+        else if (this.inWater) this._swimStep(h);
         else this._walkStep(h);
 
         // ---------------------------------------------------- integrate + snap
@@ -132,8 +151,26 @@ export class CharacterController {
 
         this.groundY = this.terrain.heightAt(this.position.x, this.position.z);
         this.terrain.normalAt(this.position.x, this.position.z, this.groundNormal);
-        // Snap with a little softness so micro-ripples don't jitter the rig.
-        this.position.y = expDamp(this.position.y, this.groundY, 26, h);
+
+        if (this.inWater) {
+            this.position.y += this.velocity.y * h;
+            this.diving = this.position.y < this.groundY - 0.3;
+        } else {
+            // Snap with a little softness so micro-ripples don't jitter the rig.
+            this.position.y = expDamp(this.position.y, this.groundY, 26, h);
+            this.velocity.y = 0;
+            this.diving = false;
+        }
+
+        // ---- breath ----------------------------------------------------
+        // No fail state anywhere else in this demo — zero breath is a
+        // forced-buoyancy nudge back toward the surface, not a death.
+        if (this.diving) {
+            this.breath = Math.max(0, this.breath - h / BREATH_DEPLETE_SECONDS);
+            if (this.breath <= 0) this.velocity.y += GASP_ASSIST * h;
+        } else {
+            this.breath = Math.min(1, this.breath + h / BREATH_RECOVER_SECONDS);
+        }
 
         // --------------------------------------------------------- bookkeeping
         this.speed = Math.hypot(this.velocity.x, this.velocity.z);
@@ -183,6 +220,56 @@ export class CharacterController {
                 const k = Math.max(0, s - d) / s;
                 this.velocity.x *= k;
                 this.velocity.z *= k;
+            }
+        }
+    }
+
+    _swimStep(h) {
+        _wish.set(
+            _fwd.x * input.moveZ + _right.x * input.moveX,
+            0,
+            _fwd.z * input.moveZ + _right.z * input.moveX
+        );
+        let vy = 0;
+        if (input.ascend) vy += 1;
+        if (input.dive) vy -= 1;
+
+        const wishLen = Math.hypot(_wish.x, _wish.z);
+        const moving = wishLen > 0.001 || vy !== 0;
+
+        if (moving) {
+            let wx = 0;
+            let wz = 0;
+            if (wishLen > 0.001) {
+                wx = (_wish.x / wishLen) * SWIM_SPEED;
+                wz = (_wish.z / wishLen) * SWIM_SPEED;
+            }
+            const wy = vy * SWIM_SPEED;
+            const a = SWIM_ACCEL * h;
+            this.velocity.x += Scalar.Clamp(wx - this.velocity.x, -a, a);
+            this.velocity.y += Scalar.Clamp(wy - this.velocity.y, -a, a);
+            this.velocity.z += Scalar.Clamp(wz - this.velocity.z, -a, a);
+
+            if (wishLen > 0.001) {
+                const want = Math.atan2(wx, wz);
+                this.facing = angleDamp(this.facing, want, 8, h);
+            }
+        } else {
+            const d = SWIM_DECEL * h;
+            const s = Math.hypot(this.velocity.x, this.velocity.y, this.velocity.z);
+            if (s > 0.0001) {
+                const k = Math.max(0, s - d) / s;
+                this.velocity.x *= k;
+                this.velocity.y *= k;
+                this.velocity.z *= k;
+            }
+        }
+
+        // Buoyancy: ease toward the local wave height unless actively diving.
+        if (!input.dive) {
+            const waveY = this.terrain.heightAt(this.position.x, this.position.z);
+            if (this.position.y < waveY - 0.05) {
+                this.velocity.y += (waveY - this.position.y) * BUOYANCY_RATE * h;
             }
         }
     }

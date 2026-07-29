@@ -382,6 +382,11 @@ export class Terrain {
         return this.heightfield.normalAt(x, z, out);
     }
 
+    /** Solid ground everywhere — the land maps have no open water. */
+    isLand(x, z) {
+        return true;
+    }
+
     dispose() {
         this.mesh.dispose();
         this.material.dispose();
