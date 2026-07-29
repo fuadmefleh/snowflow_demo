@@ -404,11 +404,16 @@ export class PeerRoom {
      * keeps working regardless, since it was never routed through the anchor.
      */
     _maybeBecomeAnchor(departedId) {
+        if (this._disposed) return;
         if (departedId !== this.roomId) return; // anchor's peer id == the room id
         const candidates = [this.selfId, ...this.memberIds].sort();
         if (candidates[0] !== this.selfId) return;
         const anchor = new Peer(this.roomId);
         anchor.once("open", () => {
+            if (this._disposed) {
+                anchor.destroy();
+                return;
+            }
             this.isAnchor = true;
             // Route future incoming connections through the new anchor peer.
             this.peer = anchor;
