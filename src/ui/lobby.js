@@ -86,6 +86,7 @@ export class Lobby {
 
     _reset() {
         this._busy = false;
+        this._pendingRoom?.dispose();
         this._pendingRoom = null;
         this._setStatus("");
         this.actions.classList.remove("lobby-hidden");
