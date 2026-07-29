@@ -1,0 +1,265 @@
+/**
+ * Remote player avatars.
+ *
+ * A remote player is rendered through the exact same `Character`/`Figure`
+ * and spell-module code the local player uses — nothing about rendering is
+ * duplicated. What differs is what drives it: instead of `input` and a real
+ * `CharacterController`, a "shadow controller" (a plain object shaped like
+ * `CharacterController`'s public fields) is written from interpolated
+ * network snapshots each frame, and handed into `Character`/`Figure` exactly
+ * as a real controller would be — those systems only ever read fields off it.
+ *
+ * Terrain marks (footprints, wakes, spell craters) are NOT reconstructed
+ * here: they arrive as already-computed `brush()` calls over the events
+ * channel and are replayed directly into the local `DeformationField` by the
+ * caller (see `main.js`) — a remote player's own `SnowContact` would recompute
+ * an *approximation* of where its interpolated feet are, which can disagree
+ * with what the source peer actually stamped.
+ */
+
+import { Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { Character } from "../character/character.js";
+import { Sweep } from "../spells/sweep.js";
+import { Ribbon } from "../spells/ribbon.js";
+import { Bloom } from "../spells/bloom.js";
+import { Crystallize } from "../spells/crystallize.js";
+import { Vortex } from "../spells/vortex.js";
+import { lerpSnapshot } from "./interp.js";
+
+/** Seconds of deliberate render delay, so there is always a snapshot on each side to interpolate between. */
+const INTERP_DELAY = 0.10;
+/** Seconds beyond the newest snapshot we'll extrapolate before just holding position. */
+const EXTRAPOLATE_MAX = 0.15;
+/** Seconds of silence before a remote player is despawned outright. */
+const TIMEOUT = 5.0;
+
+function makeShadowController() {
+    return {
+        position: new Vector3(0, 0, 0),
+        velocity: new Vector3(0, 0, 0),
+        prevVelocity: new Vector3(0, 0, 0),
+        acceleration: new Vector3(0, 0, 0),
+        facing: 0, speed: 0, speed01: 0,
+        surf: 0, surfActive: false,
+        cast: 0, castAimX: 0, castAimY: 0, castAimZ: 1,
+        lean: 0, carve: 0, streak01: 0,
+        gaitPhase: 0, stepping: true,
+        footfall: false, footIndex: 0, footPos: new Vector3(), footImpact: 0,
+        groundY: 0, groundNormal: new Vector3(0, 1, 0),
+    };
+}
+
+/**
+ * A `rig`-shaped object for the spell modules that read `ctx.rig`.
+ *
+ * `forward` is the caster's synced cast-aim direction (already computed by
+ * the source peer's real camera rig, and already carried by the motion
+ * payload as `castAimX/Y/Z`). `right`/`up` are not synced — the network
+ * payload only carries `forward` — so they're derived on the receiving end
+ * via Gram-Schmidt against world-up. This is an approximation: it won't
+ * reproduce the exact camera roll the source player had, but Ribbon's
+ * figure-eight (the only consumer of `right`/`up`) is a cosmetic flourish,
+ * not something that needs bit-exact reproduction across peers.
+ */
+function makeFakeRig(controller) {
+    const forward = new Vector3(0, 0, 1);
+    const right = new Vector3(1, 0, 0);
+    const up = new Vector3(0, 1, 0);
+    return {
+        forward, right, up,
+        camera: { position: new Vector3() },
+        addTrauma() {}, // camera shake is a local-only effect
+        _refresh() {
+            forward.set(controller.castAimX, controller.castAimY, controller.castAimZ);
+            const len = forward.length() || 1;
+            forward.scaleInPlace(1 / len);
+            const worldUp = Math.abs(forward.y) > 0.98 ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
+            Vector3.CrossToRef(worldUp, forward, right);
+            right.normalize();
+            Vector3.CrossToRef(forward, right, up);
+        },
+    };
+}
+
+class RemotePlayer {
+    constructor(scene, terrain, sky, shadows, spray, pools, palette, castsShadows) {
+        this.controller = makeShadowController();
+        this.character = new Character(scene, terrain, sky, shadows, this.controller, {
+            palette, castsShadows,
+        });
+        this.fakeRig = makeFakeRig(this.controller);
+
+        this.ctx = {
+            controller: this.controller,
+            figure: this.character.figure,
+            rig: this.fakeRig,
+            terrain,
+            deform: terrain.deform,
+            spray,
+            water: pools.water,
+            crystals: pools.crystals,
+            lights: pools.lights,
+            time: 0,
+            sprayScale: 1,
+            handPosition: (which, out, off) => this.character.figure.handPosition(which, out, off),
+        };
+        this.sweep = new Sweep(this.ctx);
+        this.ribbon = new Ribbon(this.ctx);
+        this.bloom = new Bloom(this.ctx);
+        this.crystallize = new Crystallize(this.ctx);
+        this.vortex = new Vortex(this.ctx);
+        this.spells = [this.sweep, this.ribbon, this.bloom, this.crystallize, this.vortex];
+
+        /** @type {{recvTime:number, snap:object}[]} */
+        this._buffer = [];
+        this._lastRecv = performance.now() / 1000;
+    }
+
+    applyMotion(snapshot) {
+        this._lastRecv = performance.now() / 1000;
+        this._buffer.push({ recvTime: this._lastRecv, snap: snapshot });
+        if (this._buffer.length > 4) this._buffer.shift();
+    }
+
+    applySpell(key, params) {
+        if (key === 1) this.sweep.trigger(params.ax, params.az);
+        else if (key === 2) {
+            if (params.event === "hold_start") this.ribbon.trigger();
+            else if (params.event === "release") this.ribbon.release();
+        } else if (key === 3) this.bloom.trigger(params.x, params.y, params.z);
+        else if (key === 4) this.crystallize.trigger(params.x, params.y, params.z);
+        else if (key === 5) this.vortex.trigger();
+    }
+
+    /** True once no motion has arrived for `TIMEOUT` seconds. */
+    isStale(nowSec) {
+        return nowSec - this._lastRecv > TIMEOUT;
+    }
+
+    _interpolate(nowSec) {
+        const buf = this._buffer;
+        if (buf.length === 0) return null;
+        if (buf.length === 1) return buf[0].snap;
+
+        const renderTime = nowSec - INTERP_DELAY;
+        for (let i = buf.length - 1; i > 0; i--) {
+            const a = buf[i - 1], b = buf[i];
+            if (renderTime >= a.recvTime && renderTime <= b.recvTime) {
+                const span = b.recvTime - a.recvTime || 1e-4;
+                const t = (renderTime - a.recvTime) / span;
+                return lerpSnapshot(a.snap, b.snap, t);
+            }
+        }
+
+        const newest = buf[buf.length - 1];
+        if (renderTime > newest.recvTime + EXTRAPOLATE_MAX) return newest.snap;
+        if (renderTime < buf[0].recvTime) return buf[0].snap;
+        return newest.snap;
+    }
+
+    /** @param {number} dt */
+    update(dt) {
+        const nowSec = performance.now() / 1000;
+        const snap = this._interpolate(nowSec);
+        if (snap) {
+            const c = this.controller;
+            c.position.set(snap.x, snap.y, snap.z);
+            c.velocity.set(snap.vx, 0, snap.vz);
+            c.acceleration.set(snap.ax, 0, snap.az);
+            c.facing = snap.facing;
+            c.surf = snap.surf;
+            c.lean = snap.lean;
+            c.carve = snap.carve;
+            c.gaitPhase = snap.gaitPhase;
+            c.stepping = snap.stepping;
+            c.speed = snap.speed;
+            c.cast = snap.cast;
+            c.castAimX = snap.cax;
+            c.castAimY = snap.cay;
+            c.castAimZ = snap.caz;
+        }
+
+        this.fakeRig._refresh();
+        this.ctx.time += dt;
+
+        // `Character.update(dt)` already does exactly the sequence a remote
+        // avatar needs — pose the figure, settle cloth on first frame, solve
+        // cloth, upload the transform texture — reading `this.controller`,
+        // which for this instance is the shadow controller just written
+        // above. No need to re-implement any of that here.
+        this.character.update(dt);
+
+        for (let i = 0; i < this.spells.length; i++) this.spells[i].update(dt);
+    }
+
+    sync(cameraPos) {
+        this.character.sync(cameraPos);
+    }
+
+    dispose() {
+        for (let i = 0; i < this.spells.length; i++) this.spells[i].cancel();
+        this.character.dispose();
+    }
+}
+
+export class RemotePlayerManager {
+    constructor(scene, terrain, sky, shadows, spray, pools, maxShadowCasters) {
+        this.scene = scene;
+        this.terrain = terrain;
+        this.sky = sky;
+        this.shadows = shadows;
+        this.spray = spray;
+        this.pools = pools;
+        this.maxShadowCasters = maxShadowCasters || 4;
+        /** @type {Map<string, RemotePlayer>} */
+        this.players = new Map();
+    }
+
+    spawn(peerId, palette) {
+        if (this.players.has(peerId)) return;
+        const castsShadows = this.players.size < this.maxShadowCasters;
+        const rp = new RemotePlayer(
+            this.scene, this.terrain, this.sky, this.shadows, this.spray,
+            this.pools, palette, castsShadows
+        );
+        this.players.set(peerId, rp);
+    }
+
+    despawn(peerId) {
+        const rp = this.players.get(peerId);
+        if (!rp) return;
+        rp.dispose();
+        this.players.delete(peerId);
+    }
+
+    applyMotion(peerId, snapshot) {
+        const rp = this.players.get(peerId);
+        if (rp) rp.applyMotion(snapshot);
+    }
+
+    applySpell(peerId, key, params) {
+        const rp = this.players.get(peerId);
+        if (rp) rp.applySpell(key, params);
+    }
+
+    /** Must run before `terrain.update()` — spells enqueue brushes here. */
+    update(dt) {
+        const nowSec = performance.now() / 1000;
+        for (const [peerId, rp] of this.players) {
+            if (rp.isStale(nowSec)) {
+                this.despawn(peerId);
+                continue;
+            }
+            rp.update(dt);
+        }
+    }
+
+    /** Push render uniforms — call alongside the local figure.sync(). */
+    sync(cameraPos) {
+        for (const rp of this.players.values()) rp.sync(cameraPos);
+    }
+
+    dispose() {
+        for (const peerId of Array.from(this.players.keys())) this.despawn(peerId);
+    }
+}
