@@ -1447,6 +1447,64 @@ git add src/main.js src/core/loading.js src/ui/overlay.js src/net/peerRoom.js
 git commit -m "Fix boot-screen visibility, per-session cleanup gaps, and a ghost-anchor risk on leave-mid-connect"
 ```
 
+### Fix round 2: a fifth ghost-anchor path `_disposed` didn't cover
+
+The re-review of Step 10's fix found that `_maybeBecomeAnchor` — the existing (pre-this-plan) anchor-failover logic, unrelated to any of Steps 9-10's edits — is a fifth instance of the exact same shape Step 10 exists to close, and it's a *more* dangerous one: `dispose()`'s own connection-close loop can trigger it *synchronously*, during `dispose()` itself.
+
+Trace: `dispose()` sets `this._disposed = true` first, then closes every tracked connection (`events.close()`/`state.close()`). PeerJS can fire a `"close"` event synchronously from that call, which reaches `_handlePeerLeft` → `_maybeBecomeAnchor(departedId)` — still inside the same `dispose()` call. `_maybeBecomeAnchor` has no `_disposed` check, so it can register a brand-new `Peer` under the well-known room id and, once its own `"open"` event fires (asynchronously, after `dispose()` has already returned), assign it to `this.peer` and wire it up — producing exactly the "ghost anchor nobody will ever destroy" outcome Step 10 was built to prevent, this time via the *anchor-failover* path rather than the join path.
+
+- [ ] **Step 12: Close the `_maybeBecomeAnchor` gap and re-verify**
+
+In `src/net/peerRoom.js`, change:
+
+```js
+    _maybeBecomeAnchor(departedId) {
+        if (departedId !== this.roomId) return; // anchor's peer id == the room id
+        const candidates = [this.selfId, ...this.memberIds].sort();
+        if (candidates[0] !== this.selfId) return;
+        const anchor = new Peer(this.roomId);
+        anchor.once("open", () => {
+            this.isAnchor = true;
+            // Route future incoming connections through the new anchor peer.
+            this.peer = anchor;
+            this._wireIncoming();
+        });
+        anchor.once("error", () => anchor.destroy());
+    }
+```
+
+to:
+
+```js
+    _maybeBecomeAnchor(departedId) {
+        if (this._disposed) return;
+        if (departedId !== this.roomId) return; // anchor's peer id == the room id
+        const candidates = [this.selfId, ...this.memberIds].sort();
+        if (candidates[0] !== this.selfId) return;
+        const anchor = new Peer(this.roomId);
+        anchor.once("open", () => {
+            if (this._disposed) {
+                anchor.destroy();
+                return;
+            }
+            this.isAnchor = true;
+            // Route future incoming connections through the new anchor peer.
+            this.peer = anchor;
+            this._wireIncoming();
+        });
+        anchor.once("error", () => anchor.destroy());
+    }
+```
+
+The entry guard covers the synchronous-cascade-during-`dispose()` case (`_disposed` is already `true` by the time `_handlePeerLeft` could reach this method, since `dispose()` sets it before closing any connection); the guard inside `once("open")` covers the case where `dispose()` happens later, while this claim attempt is still asynchronously in flight — the same pattern Step 10 already established for `_claimAnchor`/`_joinAsClient`.
+
+Run: `npm run build`, `npx vitest run` (still 3/3 for `peerRoom.test.js`, unaffected — this method has no dedicated test, matching the rest of this file's WebRTC-dependent convention). Re-trace: confirm the entry guard sits before the existing `if (departedId !== this.roomId) return;` line, and confirm the `once("open")` guard sits as the very first statement inside that callback, before `this.isAnchor = true`.
+
+```bash
+git add src/net/peerRoom.js
+git commit -m "Close _maybeBecomeAnchor's ghost-anchor path, found during Step 10's re-review"
+```
+
 ---
 
 ## Self-Review Notes
@@ -1461,3 +1519,4 @@ git commit -m "Fix boot-screen visibility, per-session cleanup gaps, and a ghost
   2. **(Important)** `loading.done()` physically removed `#boot` from the DOM after its first use, so even after fixing #1, no *second* `enterGame()` call could show a loading sequence at all. Folded into the same `loading.js` fix — `done()` now only hides via class, never detaches.
   3. **(Important)** `Overlay` (the F1 settings panel) had no `dispose()` — every room switch left the previous session's full settings-panel DOM subtree (and, transitively, its disposed scene's object graph) in the document forever. Fixed by adding `Overlay.dispose()` and wiring it into `teardownCurrentSession()`.
   4. **(Important)** Leaving to the lobby while a `room.connect()` attempt was still in flight (non-awaited, can take up to ~30s) could let that attempt succeed *after* `room.dispose()` already ran, producing a live anchor or mesh member nobody would ever destroy — a "ghost" other real players' browsers could connect to. Fixed with a `_disposed` flag in `PeerRoom`, checked at every point between an await and the next `this.peer` assignment.
+- **Fix round 2 (2026-07-29):** re-reviewing round 1's `_disposed` fix, the re-reviewer found a fifth instance of the same ghost-anchor shape in `_maybeBecomeAnchor` (pre-existing anchor-failover logic, untouched by round 1) — and a more dangerous one, since `dispose()`'s own connection-close loop can trigger it *synchronously*, inside `dispose()` itself, before it returns. Judged worth fixing immediately rather than deferring to the ledger: it directly undermines the exact property round 1 was built to guarantee, in the exact "leave to lobby" scenario this task exists to support, and the fix is one line plus one matching guard inside an existing callback — see Step 12.
