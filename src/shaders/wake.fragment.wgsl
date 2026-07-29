@@ -65,6 +65,8 @@ uniform glintGrazing: f32;
 uniform wakeTime: f32;
 /// Per-term diagnostic. See the switch at the bottom; `SNOWFLOW.wake.debug`.
 uniform wakeDebug: f32;
+/// 0 = snow map, 1 = sand map.
+uniform themeSand: f32;
 
 uniform spellLightPos: array<vec4f, 4>;
 uniform spellLightCol: array<vec4f, 4>;
@@ -135,10 +137,12 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     }
 
     // ------------------------------------------------------------- material
-    // Freshly displaced snow: brighter and rougher than the pack it came out of.
-    let albedo = vec3f(0.895, 0.920, 0.965);
-    let roughness = 0.80;
-    let f0 = vec3f(0.026);
+    // Freshly displaced snow: brighter and rougher than the pack it came out
+    // of. On the sand map this is a slumping wall of dust instead — warm,
+    // matte, and rougher still.
+    let albedo = mix(vec3f(0.895, 0.920, 0.965), vec3f(0.78, 0.62, 0.42), uniforms.themeSand);
+    let roughness = mix(0.80, 0.88, uniforms.themeSand);
+    let f0 = mix(vec3f(0.026), vec3f(0.045), uniforms.themeSand);
 
     // Thin at the lip, deep at the base. This is the gradient the whole read
     // rests on — see the note at the top.
@@ -259,7 +263,11 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     //     which is why a real snow cave is blue and not grey. Tying the tint to
     //     the darkening rather than to `barrel` directly means the two can never
     //     drift apart.
-    let caveTint = mix(vec3f(1.0), vec3f(0.55, 0.72, 1.0), (1.0 - occ) * 0.95);
+    let caveTint = mix(
+        vec3f(1.0),
+        mix(vec3f(0.55, 0.72, 1.0), vec3f(0.58, 0.44, 0.32), uniforms.themeSand),
+        (1.0 - occ) * 0.95
+    );
     color *= occ * caveTint;
 
     if (uniforms.glintIntensity > 0.001) {

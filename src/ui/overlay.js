@@ -8,7 +8,7 @@
  * ignore.
  */
 
-import { S, SCHEMA, set, applyPreset } from "../core/settings.js";
+import { S, SCHEMA, set, applyPreset, applyTheme } from "../core/settings.js";
 import { stats, systemMs, FrameGraph, spikes, resetSpikes } from "../core/perf.js";
 
 const CSS = `
@@ -186,6 +186,27 @@ export class Overlay {
         copy.onclick = () => this._copyPose(copy);
         pb.appendChild(copy);
 
+        // ----------------------------------------------------------- map
+        const mh = document.createElement("h2");
+        mh.textContent = "Map";
+        el.appendChild(mh);
+        const mp = document.createElement("div");
+        mp.className = "presets";
+        el.appendChild(mp);
+        this.themeBtns = {};
+        for (const name of ["snow", "sand"]) {
+            const b = document.createElement("button");
+            b.textContent = name;
+            b.onclick = () => {
+                applyTheme(name);
+                this._syncThemes();
+                this._syncWidgets();
+            };
+            mp.appendChild(b);
+            this.themeBtns[name] = b;
+        }
+        this._syncThemes();
+
         // -------------------------------------------------------- presets
         const ph = document.createElement("h2");
         ph.textContent = "Quality";
@@ -317,6 +338,12 @@ export class Overlay {
     _syncPresets() {
         for (const k in this.presetBtns) {
             this.presetBtns[k].classList.toggle("on", S.preset === k);
+        }
+    }
+
+    _syncThemes() {
+        for (const k in this.themeBtns) {
+            this.themeBtns[k].classList.toggle("on", S.surfaceTheme === k);
         }
     }
 

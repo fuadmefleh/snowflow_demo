@@ -124,7 +124,7 @@ export class SprayField {
                     "cascadeMatrices", "cascadeSplits", "cascadeParams",
                     "shadowTexel", "shadowSoftness", "shadowBias",
                     "fogDensity", "fogHeightFalloff", "fogStart", "aerialStrength",
-                    "ambientIntensity",
+                    "ambientIntensity", "themeSand",
                     ...SPELL_LIGHT_UNIFORMS,
                 ],
                 samplers: ["sprayTex", "skyLUT", "cascade0", "cascade1", "cascade2"],
@@ -290,6 +290,7 @@ export class SprayField {
         m.setFloat("fogStart", S.fogStart);
         m.setFloat("aerialStrength", S.aerialStrength);
         m.setFloat("ambientIntensity", S.ambientIntensity);
+        m.setFloat("themeSand", S.surfaceTheme === "sand" ? 1 : 0);
     }
 
     async warmUp() {

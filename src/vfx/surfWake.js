@@ -173,6 +173,7 @@ export class SurfWake {
                     "fogDensity", "fogHeightFalloff", "fogStart", "aerialStrength",
                     "ambientIntensity", "sssStrength",
                     "glintIntensity", "glintGrazing", "wakeTime", "wakeDebug",
+                    "themeSand",
                     ...SPELL_LIGHT_UNIFORMS,
                 ],
                 samplers: ["wakeTex", "skyLUT", "cascade0", "cascade1", "cascade2"],
@@ -639,6 +640,7 @@ export class SurfWake {
         m.setFloat("sssStrength", S.sssStrength);
         m.setFloat("glintIntensity", S.glintIntensity);
         m.setFloat("glintGrazing", S.glintGrazing);
+        m.setFloat("themeSand", S.surfaceTheme === "sand" ? 1 : 0);
 
         for (let i = 0; i < this._depthMats.length; i++) {
             this._depthMats[i].setFloat("wakeCount", this._count);

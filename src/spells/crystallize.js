@@ -22,6 +22,7 @@
  */
 
 import { clamp01, smooth01 } from "./bending.js";
+import { S } from "../core/settings.js";
 
 /** Seconds the whole cast takes to finish planting. */
 const PLANT_TIME = 0.85;
@@ -87,14 +88,21 @@ export class Crystallize {
 
         // ---- light ---------------------------------------------------------
         // Bright and tight while it is forming, then a low ember that lasts as
-        // long as the formation does. Ice does not emit, but the snow around a
-        // cluster of refracting prisms under a low sun genuinely does pick up
-        // caustic light, and a small amount of it here is what stops the
-        // formation looking like it was pasted on.
+        // long as the formation does. Neither ice nor glass emits on its own,
+        // but the ground around a cluster of refracting prisms under a low sun
+        // genuinely does pick up caustic light, and a small amount of it here is
+        // what stops the formation looking like it was pasted on. Cool cyan for
+        // ice on the snow map; a warm amber caustic — the colour fused sand
+        // actually throws — on the sand map.
         const form = 1 - smooth01((this.t - PLANT_TIME) / 0.9);
         const ember = 0.10 + 0.06 * Math.sin(this.t * 1.7);
         const k = 0.35 + 12.0 * form;
-        ctx.lights.add(this.x, this.y + 0.55, this.z, 7.5, 0.52, 0.80, 1.0, k * (1 + ember));
+        const isSand = S.surfaceTheme === "sand";
+        ctx.lights.add(
+            this.x, this.y + 0.55, this.z, 7.5,
+            isSand ? 1.0 : 0.52, isSand ? 0.65 : 0.80, isSand ? 0.25 : 1.0,
+            k * (1 + ember)
+        );
 
         // ---- frost spray ---------------------------------------------------
         if (this.t < PLANT_TIME + 0.4) this._frost(dt);

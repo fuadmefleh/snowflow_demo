@@ -10,6 +10,11 @@
 
 /** @type {Record<string, number|boolean|string>} */
 export const S = {
+    // --------------------------------------------------------------- surface
+    /** Which map is loaded. Drives the terrain/spell/particle material branch
+     *  plus a bundle of atmosphere defaults — see `SURFACE_THEMES` below. */
+    surfaceTheme: "snow", // "snow" | "sand"
+
     // ---------------------------------------------------------------- quality
     preset: "ultra",
     resolutionScale: 1.0,
@@ -142,7 +147,7 @@ export const SCHEMA = [
         ],
     },
     {
-        group: "Snow",
+        group: "Surface",
         items: [
             { k: "glintIntensity", l: "Glint", t: "f", min: 0, max: 2, step: 0.01 },
             { k: "glintGrazing", l: "Glint gate", t: "f", min: 0, max: 1, step: 0.01 },
@@ -150,7 +155,7 @@ export const SCHEMA = [
             { k: "sssRadius", l: "SSS radius", t: "f", min: 0.1, max: 3, step: 0.01 },
             { k: "detailNormalStrength", l: "Detail normals", t: "f", min: 0, max: 2, step: 0.01 },
             { k: "macroHeightScale", l: "Dune height", t: "f", min: 0, max: 2, step: 0.01 },
-            { k: "sastrugiStrength", l: "Sastrugi", t: "f", min: 0, max: 2, step: 0.01 },
+            { k: "sastrugiStrength", l: "Ripples", t: "f", min: 0, max: 2, step: 0.01 },
         ],
     },
     {
@@ -162,7 +167,7 @@ export const SCHEMA = [
         ],
     },
     {
-        group: "Snow-surf",
+        group: "Surface carve",
         items: [
             { k: "wakeHeight", l: "Wake height", t: "f", min: 0, max: 2, step: 0.01 },
             { k: "wakeSpray", l: "Plume density", t: "f", min: 0, max: 2.5, step: 0.01 },
@@ -184,7 +189,7 @@ export const SCHEMA = [
         group: "Post",
         items: [
             { k: "taa", l: "TAA", t: "b" },
-            { k: "ssr", l: "SSR (ice)", t: "b" },
+            { k: "ssr", l: "SSR (reflect.)", t: "b" },
             { k: "dof", l: "Depth of field", t: "b" },
             { k: "bloom", l: "Bloom", t: "b" },
             { k: "grain", l: "Film grain", t: "b" },
@@ -221,6 +226,36 @@ export const PRESETS = {
     balanced: {
         deformResolution: 1024, resolutionScale: 0.85,
         ssr: false, dof: false,
+    },
+};
+
+/**
+ * Per-map defaults, applied on top of whatever is already set — the same
+ * mechanism `PRESETS` uses for quality tiers. Only the keys a theme actually
+ * wants to move need listing; everything else carries over from snow's
+ * defaults above.
+ */
+export const SURFACE_THEMES = {
+    snow: {},
+    sand: {
+        // Golden Sahara: high, warm sun rather than snow's low raking one.
+        sunElevation: 32, sunIntensity: 5.4, sunTempWarm: 0.5,
+        // Sand throws almost none of snow's cool blue shadow cast.
+        ambientBlue: 0.25,
+        // A low, dense heat-haze layer rather than clean cold air.
+        fogDensity: 0.011, fogHeightFalloff: 0.02,
+        // Distant sandstone mesas, not a 2 km alpine range.
+        mountainHeight: 900,
+        // Sparse mica sparkle rather than snow's ice-crystal glints, and
+        // sand has none of snow's millimetre-scale subsurface scatter.
+        glintIntensity: 0.28, glintGrazing: 0.6, sssStrength: 0.08,
+        // Flatter macro dunes, finer wind-rippled micro-relief.
+        macroHeightScale: 0.85, sastrugiStrength: 1.3,
+        // A dust plume carries far less mass than thrown powder.
+        wakeSpray: 0.65,
+        // Sand's albedo sits well below snow's near-white, so it needs more
+        // exposure and less contrast to read at the same mid-tone.
+        exposure: 0.14, contrast: 1.05, bloomStrength: 0.10,
     },
 };
 
@@ -265,5 +300,13 @@ export function applyPreset(name) {
     const p = PRESETS[name];
     if (!p) return;
     S.preset = name;
+    for (const k in p) set(k, p[k]);
+}
+
+/** @param {keyof typeof SURFACE_THEMES} name */
+export function applyTheme(name) {
+    const p = SURFACE_THEMES[name];
+    if (!p) return;
+    S.surfaceTheme = name;
     for (const k in p) set(k, p[k]);
 }

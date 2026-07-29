@@ -29,6 +29,8 @@ uniform fogDensity: f32;
 uniform fogHeightFalloff: f32;
 uniform fogStart: f32;
 uniform aerialStrength: f32;
+/// 0 = snow map (a polar range), 1 = sand map (sun-bleached mesas).
+uniform themeSand: f32;
 
 /// Shade a point on the far range.
 ///
@@ -41,22 +43,22 @@ fn shadeRidge(hit: RidgeHit, dir: vec3f) -> vec3f {
     let N = hit.normal;
     let L = uniforms.sunDir;
 
-    // Snow almost everywhere, rock only on the faces too steep to hold it. This
-    // is a polar range, not an alpine one: there is no snow line to speak of, and
-    // the first version's 120-460 m ramp put rock across the whole visible band
-    // and turned the horizon into a dark smear. Rock is here for the *break* it
-    // gives a white massif, not as a ground cover.
+    // Snow map: snow almost everywhere, rock only on the faces too steep to
+    // hold it — a polar range, not an alpine one, so there is no snow line to
+    // speak of. Sand map: the same steepness mask instead separates sun-baked
+    // sandstone caprock from a duskier, more weathered cliff face. Either way
+    // rock is here for the *break* it gives the massif, not as a ground cover.
     let steep = 1.0 - N.y;
     let snowMask = clamp(1.0 - smoothstep(0.46, 0.80, steep), 0.0, 1.0);
 
-    let rock = vec3f(0.052, 0.055, 0.066);
-    let snow = vec3f(0.855, 0.885, 0.945);
+    let rock = mix(vec3f(0.052, 0.055, 0.066), vec3f(0.30, 0.19, 0.12), uniforms.themeSand);
+    let snow = mix(vec3f(0.855, 0.885, 0.945), vec3f(0.62, 0.42, 0.26), uniforms.themeSand);
     let albedo = mix(rock, snow, snowMask);
 
     let shadow = ridgeShadow(hit.pos, hit.height, L, uniforms.ridgeAmp);
 
     const INV_PI: f32 = 0.31830988618;
-    let diff = wrapDiffuse(dot(N, L), mix(0.15, 0.62, snowMask));
+    let diff = wrapDiffuse(dot(N, L), mix(0.15, 0.62, snowMask) * mix(1.0, 0.4, uniforms.themeSand));
     var col = albedo * INV_PI * uniforms.sunRadiance * diff * shadow;
 
     // --- subsurface ---------------------------------------------------------
@@ -71,10 +73,11 @@ fn shadeRidge(hit: RidgeHit, dir: vec3f) -> vec3f {
     // its best: looking into a low sun.
     //
     // Same `snowSubsurface` the ground runs, so the two cannot disagree about
-    // what back-lit snow does.
+    // what back-lit snow does. Sandstone has none of this, so it is faded out
+    // on the sand map rather than swapped for a different term.
     let V = -dir;
     col += snowSubsurface(N, L, V, uniforms.sunRadiance, 0.45, snowMask, 1.0)
-         * albedo * mix(0.5, 1.0, shadow);
+         * albedo * mix(0.5, 1.0, shadow) * mix(1.0, 0.08, uniforms.themeSand);
 
     // Sky fill. At this distance it is most of what is left after extinction,
     // and it is the reason distant snow reads blue rather than grey.

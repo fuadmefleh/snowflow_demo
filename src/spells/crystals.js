@@ -106,7 +106,7 @@ export class CrystalField {
                     "shadowTexel", "shadowSoftness", "shadowBias",
                     "fogDensity", "fogHeightFalloff", "fogStart", "aerialStrength",
                     "ambientIntensity", "sssStrength",
-                    "glintIntensity", "glintGrazing",
+                    "glintIntensity", "glintGrazing", "themeSand",
                     ...SPELL_LIGHT_UNIFORMS,
                 ],
                 samplers: ["crystalTex", "skyLUT", "cascade0", "cascade1", "cascade2"],
@@ -295,6 +295,7 @@ export class CrystalField {
         m.setFloat("sssStrength", S.sssStrength);
         m.setFloat("glintIntensity", S.glintIntensity);
         m.setFloat("glintGrazing", S.glintGrazing);
+        m.setFloat("themeSand", S.surfaceTheme === "sand" ? 1 : 0);
 
         this.lights.apply(m);
     }

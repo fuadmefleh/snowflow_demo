@@ -80,6 +80,8 @@ uniform glintGrazing: f32;
 uniform spellLightPos: array<vec4f, 4>;
 uniform spellLightCol: array<vec4f, 4>;
 uniform spellLightCount: f32;
+/// 0 = Crystallise (ice, snow map), 1 = Fulgurite (fused glass, sand map).
+uniform themeSand: f32;
 
 #include<snowShadowLookup>
 
@@ -88,6 +90,10 @@ uniform spellLightCount: f32;
 /// glacier-sized one really would — but not so strong that the whole formation
 /// saturates to one flat blue, which is what 4.2 in red did.
 const ICE_ABSORB: vec3f = vec3f(2.35, 0.60, 0.24);
+/// Fulgurite absorbs blue hardest and red least, the opposite of ice — the
+/// sand it fused from was full of iron-oxide, and that's the tint that
+/// survives inside the glass.
+const GLASS_ABSORB: vec3f = vec3f(0.85, 1.65, 2.75);
 
 @fragment
 fn main(input: FragmentInputs) -> FragmentOutputs {
@@ -110,14 +116,15 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     let sun = uniforms.sunRadiance;
     const INV_PI: f32 = 0.31830988618;
 
-    // ---- frost --------------------------------------------------------------
-    // Where the crystal comes out of the drift it is not clear — it is packed
-    // with the snow it grew through. That gradient is what attaches it to the
-    // ground; without it a crystal looks placed on the surface rather than grown
-    // out of it, which is the single failure this effect cannot afford.
-    // Confined to the bottom fifth: the frost is there to attach the crystal to
-    // the drift, and any more of it than that is a white prism with a clear tip
-    // rather than an ice prism standing in snow.
+    // ---- frost / fused crust --------------------------------------------------
+    // Where the crystal comes out of the drift it is not clear — on the snow map
+    // it is packed with the snow it grew through; on the sand map it is fused
+    // sand the strike didn't fully vitrify. Either way that gradient is what
+    // attaches it to the ground; without it a crystal looks placed on the
+    // surface rather than grown out of it, which is the single failure this
+    // effect cannot afford. Confined to the bottom fifth: any more of it than
+    // that is a solid prism with a clear tip rather than one standing in the
+    // surface it grew from.
     let grain = noise2(world.xz * 34.0 + input.vSeed * 19.0) * 0.5 + 0.5;
     let frost = clamp(
         (1.0 - smoothstep(0.01, 0.22, input.vHeight01)) * (0.45 + 0.6 * grain),
@@ -127,22 +134,28 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // Optical path through the crystal: long across a facet seen edge-on, short
     // through one seen face-on, and longer near the thick base than at the tip.
     // The constant term carries the colour through the middle of the prism; a
-    // path that only opens up at grazing puts all of the blue on the silhouette,
-    // where the Fresnel reflection then replaces it with sky.
+    // path that only opens up at grazing puts all of the colour on the
+    // silhouette, where the Fresnel reflection then replaces it with sky.
     let path = clamp(
         (0.16 + 0.42 * (1.0 - input.vHeight01)) * (0.7 + 2.0 * (1.0 - NdotV)),
         0.02, 1.4
     );
-    let transmit = exp(-ICE_ABSORB * path);
+    let absorb = mix(ICE_ABSORB, GLASS_ABSORB, uniforms.themeSand);
+    let transmit = exp(-absorb * path);
 
     // ---- refraction, with dispersion ---------------------------------------
     // Same construction as the spell water: the sky LUT holds both the sky and
     // the solved snow bounce, so one lookup along the refracted ray is a
     // physically-derived estimate of what is behind the crystal in any direction.
+    // Ice sits around 1.31; fused silica glass runs closer to 1.50 — both with
+    // a little chromatic spread across channels for the dispersion glint.
+    let iorR = mix(1.3050, 1.496, uniforms.themeSand);
+    let iorG = mix(1.3090, 1.500, uniforms.themeSand);
+    let iorB = mix(1.3170, 1.507, uniforms.themeSand);
     let mirror = reflect(-V, N);
-    let rr = refract(-V, N, 1.0 / 1.3050);
-    let rg = refract(-V, N, 1.0 / 1.3090);
-    let rb = refract(-V, N, 1.0 / 1.3170);
+    let rr = refract(-V, N, 1.0 / iorR);
+    let rg = refract(-V, N, 1.0 / iorG);
+    let rb = refract(-V, N, 1.0 / iorB);
     let dr = select(mirror, rr, dot(rr, rr) > 0.5);
     let dg = select(mirror, rg, dot(rg, rg) > 0.5);
     let db = select(mirror, rb, dot(rb, rb) > 0.5);
@@ -161,7 +174,11 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // The 1/PI belongs in front of a scattering lobe; see the same note in the
     // water material, where leaving it out clipped the whole body to white.
     let through = backScatter(N, L, V, 0.42, 2.2, 1.0);
-    let deepTint = mix(vec3f(0.42, 0.74, 1.0), vec3f(0.86, 0.95, 1.0), exp(-path * 2.5));
+    let deepTint = mix(
+        mix(vec3f(0.42, 0.74, 1.0), vec3f(0.86, 0.95, 1.0), exp(-path * 2.5)),
+        mix(vec3f(0.80, 0.42, 0.08), vec3f(0.95, 0.80, 0.55), exp(-path * 2.5)),
+        uniforms.themeSand
+    );
     color += sun * INV_PI * deepTint * through * uniforms.sssStrength * 1.6
            * mix(0.25, 1.0, shadow);
 
@@ -170,9 +187,9 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     color += shIrradiance(N, uniforms.shR) * uniforms.ambientIntensity * INV_PI
            * deepTint * 0.9;
 
-    // ---- frosted skin -------------------------------------------------------
+    // ---- frosted / fused-crust skin ------------------------------------------
     if (frost > 0.002) {
-        let fa = vec3f(0.88, 0.915, 0.965);
+        let fa = mix(vec3f(0.88, 0.915, 0.965), vec3f(0.58, 0.42, 0.26), uniforms.themeSand);
         var fc = fa * INV_PI * sun * wrapDiffuse(NdotL, 0.62) * shadow;
         fc += fa * INV_PI * shIrradiance(N, uniforms.shR) * uniforms.ambientIntensity;
         fc += snowSubsurface(N, L, V, sun, 0.4, uniforms.sssStrength, 1.3)
@@ -181,8 +198,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     }
 
     // ---- surface ------------------------------------------------------------
+    // Ice sits near 0.02 base reflectance; glass runs a little hotter, near 0.04.
+    let surfF0 = mix(0.021, 0.040, uniforms.themeSand);
     let rough = mix(0.045, 0.42, frost);
-    let F = fresnelSchlick(NdotV, vec3f(0.021));
+    let F = fresnelSchlick(NdotV, vec3f(surfF0));
     let skyRefl = textureSampleLevel(skyLUT, skyLUTSampler, dirToLatLong(mirror), rough * 6.0).rgb;
     color = mix(color, skyRefl, F * (1.0 - frost * 0.75));
 
@@ -190,7 +209,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         let H = normalize(V + L);
         let D = distributionGGX(clamp(dot(N, H), 0.0, 1.0), rough);
         let Vis = visSmithGGXCorrelated(NdotV, NdotL, rough);
-        let Fs = fresnelSchlick(clamp(dot(V, H), 0.0, 1.0), vec3f(0.021));
+        let Fs = fresnelSchlick(clamp(dot(V, H), 0.0, 1.0), vec3f(surfF0));
         color += sun * D * Vis * Fs * NdotL * shadow;
     }
 
@@ -203,9 +222,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     }
 
     if (uniforms.spellLightCount > 0.5) {
+        let clearCol = mix(vec3f(0.3, 0.6, 0.85), vec3f(0.75, 0.45, 0.15), uniforms.themeSand);
         color += spellLightingSurface(
-            world, N, V, mix(vec3f(0.3, 0.6, 0.85), vec3f(0.88), frost),
-            vec3f(0.021), rough, 0.5,
+            world, N, V, mix(clearCol, vec3f(0.88), frost),
+            vec3f(surfF0), rough, 0.5,
             uniforms.spellLightPos, uniforms.spellLightCol, uniforms.spellLightCount
         );
     }

@@ -105,7 +105,7 @@ export class Terrain {
                     "sssStrength", "sssRadius",
                     "fogDensity", "fogHeightFalloff", "fogStart", "aerialStrength",
                     "deformCenter", "deformSize", "deformTexel", "deformDepthScale",
-                    "ambientIntensity", "debugMode", "screenSize",
+                    "ambientIntensity", "debugMode", "screenSize", "themeSand",
                     ...SPELL_LIGHT_UNIFORMS,
                 ],
                 samplers: [
@@ -323,6 +323,7 @@ export class Terrain {
         m.setFloat("deformDepthScale", S.deformDepth);
 
         m.setFloat("debugMode", DEBUG_MODES[S.debugView] ?? 0);
+        m.setFloat("themeSand", S.surfaceTheme === "sand" ? 1 : 0);
         _screen.set(
             this.scene.getEngine().getRenderWidth(),
             this.scene.getEngine().getRenderHeight()

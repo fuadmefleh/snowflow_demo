@@ -133,6 +133,7 @@ export class Sky {
                     "fogHeightFalloff",
                     "fogStart",
                     "aerialStrength",
+                    "themeSand",
                 ],
                 samplers: ["skyLUT"],
                 shaderLanguage: ShaderLanguage.WGSL,
@@ -369,6 +370,7 @@ export class Sky {
         m.setFloat("fogHeightFalloff", S.fogHeightFalloff);
         m.setFloat("fogStart", S.fogStart);
         m.setFloat("aerialStrength", S.aerialStrength);
+        m.setFloat("themeSand", S.surfaceTheme === "sand" ? 1 : 0);
     }
 
     dispose() {

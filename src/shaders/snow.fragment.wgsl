@@ -85,6 +85,10 @@ uniform deformDepthScale: f32;
 uniform ambientIntensity: f32;
 uniform debugMode: f32;
 uniform screenSize: vec2f;
+/// 0 = snow map, 1 = sand map. Selects the material branch below; every other
+/// term in this shader (shadows, deform geometry, aerial perspective) is
+/// shared between the two maps unchanged.
+uniform themeSand: f32;
 
 // Spell lights. See `lib/spellLights.wgsl`; zero-count on almost every frame.
 uniform spellLightPos: array<vec4f, 4>;
@@ -317,28 +321,45 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // Snow albedo sits in a narrow, high, slightly blue band. It is never 1.0:
     // pushing albedo to white is what produces the blown-out clipped highlights
     // that read as "untextured white blob" rather than as snow.
-    var albedo = vec3f(0.855, 0.885, 0.945);
-    var roughness = 0.62;
-    var f0 = vec3f(0.028);
+    //
+    // Sand runs the same displacement-driven branches below (compression, the
+    // glaze channel, rock, loose/kicked-up mass) with a warm ochre palette and
+    // almost no subsurface scatter instead of snow's translucency — `sssStrength`
+    // is what actually drives the scatter term, and the sand map's preset in
+    // `SURFACE_THEMES` sets that near zero, so no branch is needed here for it.
+    let sandTheme = uniforms.themeSand;
+    var albedo = mix(vec3f(0.855, 0.885, 0.945), vec3f(0.74, 0.60, 0.40), sandTheme);
+    var roughness = mix(0.62, 0.75, sandTheme);
+    var f0 = mix(vec3f(0.028), vec3f(0.045), sandTheme);
     var thickness = 1.0; // 1 = deep drift, 0 = thin crust
 
-    // Compressed snow: denser, darker, tighter specular, scatters less.
-    albedo = mix(albedo, vec3f(0.62, 0.665, 0.755), compression * 0.85);
-    roughness = mix(roughness, 0.34, compression);
+    // Compressed: packed snow or damp, trodden sand — denser, darker, tighter
+    // specular, scatters less.
+    let compressedCol = mix(vec3f(0.62, 0.665, 0.755), vec3f(0.42, 0.32, 0.22), sandTheme);
+    albedo = mix(albedo, compressedCol, compression * 0.85);
+    roughness = mix(roughness, mix(0.34, 0.5, sandTheme), compression);
     thickness = mix(thickness, 0.35, compression);
 
-    // Refrozen ice: smooth and genuinely reflective.
-    albedo = mix(albedo, vec3f(0.42, 0.56, 0.70), iceAmount * 0.8);
-    roughness = mix(roughness, 0.07, iceAmount);
+    // The glaze channel: refrozen ice on the snow map, fused glass — from the
+    // Fulgurite spell — on the sand map. Both are smooth and genuinely
+    // reflective, just tinted differently.
+    let glazeCol = mix(vec3f(0.42, 0.56, 0.70), vec3f(0.16, 0.13, 0.10), sandTheme);
+    albedo = mix(albedo, glazeCol, iceAmount * 0.8);
+    roughness = mix(roughness, mix(0.07, 0.08, sandTheme), iceAmount);
     f0 = mix(f0, vec3f(0.045), iceAmount);
     thickness = mix(thickness, 0.15, iceAmount);
 
-    // Exposed rock. Snow keeps its grip on the flatter faces, so the mask is
-    // gated by slope rather than applied flat.
+    // Exposed rock: dark alpine rock, or sun-bleached sandstone. Snow/sand keep
+    // their grip on the flatter faces, so the mask is gated by slope rather
+    // than applied flat.
     let rockExposed = rockMask * smoothstep(0.32, 0.66, 1.0 - N.y);
     if (rockExposed > 0.001) {
         let rn = noise2(world.xz * 2.3) * 0.5 + 0.5;
-        let rockCol = mix(vec3f(0.055, 0.058, 0.068), vec3f(0.115, 0.112, 0.118), rn);
+        let rockCol = mix(
+            mix(vec3f(0.055, 0.058, 0.068), vec3f(0.115, 0.112, 0.118), rn),
+            mix(vec3f(0.34, 0.22, 0.14), vec3f(0.52, 0.36, 0.22), rn),
+            sandTheme
+        );
         albedo = mix(albedo, rockCol, rockExposed);
         roughness = mix(roughness, 0.85, rockExposed);
         thickness = mix(thickness, 0.0, rockExposed);
@@ -368,11 +389,13 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     //     sky out of it.
     if (deformBerm > 0.002) {
         let loose = clamp(deformBerm * 5.0, 0.0, 1.0);
-        albedo = mix(albedo, vec3f(0.895, 0.920, 0.965), loose * 0.55);
+        let looseCol = mix(vec3f(0.895, 0.920, 0.965), vec3f(0.80, 0.66, 0.46), sandTheme);
+        albedo = mix(albedo, looseCol, loose * 0.55);
         roughness = mix(roughness, 0.78, loose * 0.7);
         thickness = mix(thickness, 1.0, loose * 0.6);
-        // Broken snow has crystal faces pointing everywhere, which is where the
-        // chunky granular read at a trail edge actually comes from.
+        // Broken snow has crystal faces pointing everywhere; kicked-up sand has
+        // the same loose, many-grain-facet read. Either way it's where the
+        // chunky granular look at a trail edge comes from.
         let chunk = noise2(world.xz * 34.0) * 0.5 + 0.5;
         albedo *= 1.0 - loose * 0.10 * chunk;
     }
@@ -508,7 +531,11 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     //     is blue and not grey. The tint is the same `deepTint` the subsurface
     //     term uses, and tying it to the darkening rather than to `deformDepth`
     //     means the two can never drift apart.
-    let caveTint = mix(vec3f(1.0), vec3f(0.55, 0.72, 1.0), (1.0 - ao) * 0.95);
+    let caveTint = mix(
+        vec3f(1.0),
+        mix(vec3f(0.55, 0.72, 1.0), vec3f(0.58, 0.44, 0.32), sandTheme),
+        (1.0 - ao) * 0.95
+    );
     color *= ao * caveTint;
 
     // ------------------------------------------------------- aerial perspective

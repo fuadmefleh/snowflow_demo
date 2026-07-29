@@ -61,6 +61,8 @@ uniform ambientIntensity: f32;
 uniform spellLightPos: array<vec4f, 4>;
 uniform spellLightCol: array<vec4f, 4>;
 uniform spellLightCount: f32;
+/// 0 = snow map, 1 = sand map.
+uniform themeSand: f32;
 
 #include<snowShadowLookup>
 
@@ -107,9 +109,11 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     const INV_PI: f32 = 0.31830988618;
 
     // Snow crystals in air scatter almost isotropically at the surface and very
-    // strongly forward through the volume, so both terms are needed.
-    let albedo = vec3f(0.92, 0.94, 0.98);
-    let diff = wrapDiffuse(dot(N, L), 0.75);
+    // strongly forward through the volume, so both terms are needed. Dust motes
+    // are opaque grains rather than translucent crystals, so on the sand map the
+    // albedo goes warm and matte and the forward-scatter glow is cut back hard.
+    let albedo = mix(vec3f(0.92, 0.94, 0.98), vec3f(0.72, 0.60, 0.42), uniforms.themeSand);
+    let diff = wrapDiffuse(dot(N, L), mix(0.75, 0.45, uniforms.themeSand));
     var color = albedo * INV_PI * sun * diff * shadow;
 
     // Forward scatter through the puff. `mu` is 1 looking straight into the sun.
@@ -121,7 +125,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // puff comes out four times brighter than sunlit snow and clips to flat
     // white.
     let mu = dot(-V, L);
-    let fwd = phaseMie(mu, 0.55) * 0.85;
+    let fwd = phaseMie(mu, 0.55) * mix(0.85, 0.25, uniforms.themeSand);
     color += sun * albedo * fwd * mix(0.25, 1.0, shadow) * (1.0 - kind * 0.5);
 
     // Sky, which is what fills the shadowed side and keeps it blue.
