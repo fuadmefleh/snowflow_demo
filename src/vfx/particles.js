@@ -52,6 +52,13 @@ const CAPACITY = 5120;
 /** Terminal fall speed of a snow grain, m/s. Drag is tuned to land here. */
 const TERMINAL = 1.9;
 
+/**
+ * Steady rise speed for a `noSettle` grain (a bubble), m/s. Only used for
+ * grains spawned with `noSettle` set — see the note on that flag on `emit()`
+ * and the integration branch in `update()`.
+ */
+const BUBBLE_RISE_SPEED = 0.75;
+
 const _right = new Vector3();
 const _up = new Vector3();
 const _splits = new Vector4();
@@ -88,6 +95,14 @@ export class SprayField {
          * it.
          */
         this.drag = new Float32Array(CAPACITY);
+        /**
+         * 1 when this grain opts out of the settle-on-ground clamp below and
+         * instead eases toward a steady rise speed — used by rising bubbles,
+         * which spawn underwater and must not be treated as "landing" on the
+         * wave surface the moment they touch it from below. 0 for everything
+         * else. See `emit()`'s `noSettle` parameter.
+         */
+        this.noSettle = new Uint8Array(CAPACITY);
         /** Index of the next slot to try. Wraps; a live slot is skipped. */
         this._next = 0;
         this.liveCount = 0;
@@ -156,8 +171,11 @@ export class SprayField {
      * @param {number} kind 0 powder, 1 clod — appearance only
      * @param {number} [drag] 1/s. Defaults to the fall-in-place value for a
      *   grain of settling powder; pass something near 1 for anything thrown.
+     * @param {number|boolean} [noSettle] Truthy to opt this grain out of the
+     *   settle-on-ground clamp and give it a buoyant rise instead — see the
+     *   `noSettle` array above. Defaults to false/0 for every existing caller.
      */
-    emit(x, y, z, vx, vy, vz, size, life, kind, drag) {
+    emit(x, y, z, vx, vy, vz, size, life, kind, drag, noSettle) {
         // Find a free slot. Bounded scan: after CAPACITY tries the pool is full
         // and the emission is simply dropped, which at these counts never
         // happens and is the right failure anyway — a hitch is worse than a
@@ -178,6 +196,7 @@ export class SprayField {
         this.size[i] = size;
         this.kind[i] = kind;
         this.drag[i] = drag === undefined ? (kind > 0.5 ? 1.1 : 5.2) : drag;
+        this.noSettle[i] = noSettle ? 1 : 0;
         this.seed[i] = (i * 0.618033 + x * 0.137 + z * 0.311) % 1;
     }
 
@@ -221,16 +240,31 @@ export class SprayField {
             const vy = this.vel[o + 1];
             this.vel[o] += (wx - this.vel[o]) * Math.min(1, k * h);
             this.vel[o + 2] += (wz - this.vel[o + 2]) * Math.min(1, k * h);
-            this.vel[o + 1] = vy + (-9.81 - k * (vy + TERMINAL)) * h;
+            if (this.noSettle[i]) {
+                // Buoyant, not falling: ease toward a steady rise speed
+                // instead of the gravity+drag fall used by everything else.
+                // (The fall ODE below has no positive-drag equilibrium above
+                // zero, so it can never sustain a rise — see the class doc on
+                // `OceanContact` for the derivation.)
+                this.vel[o + 1] = vy + (BUBBLE_RISE_SPEED - vy) * Math.min(1, k * h);
+            } else {
+                this.vel[o + 1] = vy + (-9.81 - k * (vy + TERMINAL)) * h;
+            }
 
             this.pos[o] += this.vel[o] * h;
             this.pos[o + 1] += this.vel[o + 1] * h;
             this.pos[o + 2] += this.vel[o + 2] * h;
 
-            // Settle on the snow instead of falling through it. The grain does
-            // not bounce — it is snow landing on snow — it just stops and fades.
             const g = this.terrain.heightAt(this.pos[o], this.pos[o + 2]);
-            if (this.pos[o + 1] < g) {
+            if (this.noSettle[i]) {
+                // A rising grain reaching the surface has arrived, not
+                // landed — end it here instead of running the settle clamp
+                // below, which is for grains coming down onto solid ground.
+                if (this.pos[o + 1] >= g) this.age[i] = this.life[i];
+            } else if (this.pos[o + 1] < g) {
+                // Settle on the snow instead of falling through it. The grain
+                // does not bounce — it is snow landing on snow — it just
+                // stops and fades.
                 this.pos[o + 1] = g;
                 this.vel[o] *= 0.2; this.vel[o + 1] = 0; this.vel[o + 2] *= 0.2;
                 // Kill it faster once it is down.

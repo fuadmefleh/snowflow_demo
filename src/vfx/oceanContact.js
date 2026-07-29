@@ -1,43 +1,74 @@
 /**
  * Splash-on-entry/exit and bubble-while-diving particles — the water map's
  * equivalent of `SnowContact`, reusing the existing pooled `SprayField`
- * unchanged: no simulation changes were needed, only how it's called.
+ * for both effects.
  *
  * A note on the bubble's vertical motion, because it looks like it should be
- * a one-line "give it upward velocity and low drag" and is not.
- * `SprayField`'s per-particle integrator (`update()` in `particles.js`) is:
+ * a one-line "give it upward velocity and low drag" and is not quite.
+ * `SprayField`'s default per-particle integrator (`update()` in
+ * `particles.js`) is:
  *
  *   vy += (-9.81 - drag * (vy + TERMINAL)) * h        // TERMINAL = 1.9
  *
  * That is drag pulling the grain toward a *falling* equilibrium at
  * `-TERMINAL - 9.81/drag`, which is negative for every `drag > 0` — there is
- * no positive-drag configuration that produces a sustained rise, because the
- * gravity term is a flat `-9.81` offset the drag term can only add to (for
- * any `vy > -TERMINAL`, `-drag*(vy+TERMINAL)` is itself negative, so positive
- * drag makes a rising grain decelerate *faster* than gravity alone, not
- * slower). A negative `drag`, which is what would be needed to counteract
- * that offset, is worse: the ODE becomes `vy' = 9.81 + drag*(vy+TERMINAL)`
- * essentially (i.e. `vy' = |drag|*vy + b`) — a positive feedback coefficient,
- * so it has an *unstable* equilibrium. A numeric check
- * (`drag = -0.6`, `vy0 = 0.7`) shows the particle doesn't rise indefinitely;
- * it decelerates, crosses zero within ~0.1s, and then free-falls with
- * *increasing* downward acceleration — the opposite of "sustained buoyant
- * rise" and worse than plain falling snow.
+ * no positive-drag configuration of that ODE that produces a sustained rise,
+ * because the gravity term is a flat `-9.81` offset the drag term can only
+ * add to (for any `vy > -TERMINAL`, `-drag*(vy+TERMINAL)` is itself negative,
+ * so positive drag makes a rising grain decelerate *faster* than gravity
+ * alone, not slower). A negative `drag`, which is what would be needed to
+ * counteract that offset, is worse: the ODE becomes
+ * `vy' = 9.81 + drag*(vy+TERMINAL)` essentially (i.e. `vy' = |drag|*vy + b`)
+ * — a positive feedback coefficient, so it has an *unstable* equilibrium. A
+ * numeric check (`drag = -0.6`, `vy0 = 0.7`) confirms the particle doesn't
+ * rise indefinitely; it decelerates, crosses zero within ~0.1s, and then
+ * free-falls with *increasing* downward acceleration.
  *
- * So a bubble here can't actually defy gravity — it can only get a brief
- * upward "pop" that arcs over under gravity, same as any other thrown grain.
- * The trick is tuning `vy0`/`drag`/`life` so that arc's apex, and the flat
- * hover near it, lands inside the particle's high-alpha window (`SprayField`
- * fades alpha up over the first 1/8 of `life` and back down as
- * `(1 - age/life)^2`), so it reads as "bubbles drifting up and fading" rather
- * than "bubbles falling once they're barely visible". A moderate `drag` of
- * 1.1 (already the codebase's default for a "thrown clod", i.e. anything
- * that should carry an arc rather than dead-stop) with `vy0` in 0.9-1.5 m/s
- * and a short `life` of 0.5-0.8s keeps the grain within about 5-10cm of its
- * spawn height through the visible portion of its life, only actually
- * sinking once alpha is already down near zero — verified numerically, not
- * just by inspection (forward-Euler trace at h=1/60 matching the real loop).
+ * So a bubble can't be given genuine buoyancy through the default fall ODE
+ * at any drag setting — it needs a different integration branch, not just
+ * different tuning constants. `SprayField` grains carry a `noSettle` flag
+ * (see `emit()`/`update()` in `particles.js`) for exactly this: a `noSettle`
+ * grain skips the default `vy' = ...` fall entirely and instead eases toward
+ * a small steady rise speed (`BUBBLE_RISE_SPEED`, currently 0.75 m/s) each
+ * tick, so it actually ascends for its whole life rather than arcing over.
+ * `noSettle` also skips the settle-on-ground clamp (which would otherwise
+ * treat the bubble reaching the wave surface *from below* as "landed" and
+ * teleport/freeze it there — the bug this flag was added to fix) and instead
+ * ends the grain's life the moment it reaches the surface, since a bubble
+ * arriving there has nothing left to do. `_bubble()` below passes `noSettle`
+ * on every emit; `_splash()`'s droplets do not, and correctly fall under
+ * gravity like any other thrown grain.
  */
+
+/**
+ * Depth (metres below the local wave surface) at which `OceanContact`
+ * considers a dive to have started/ended, for its own splash-burst
+ * hysteresis. Straddles `character.diving`'s bare 0.3 threshold with a
+ * deadband so wave bobbing near that line doesn't retrigger a splash.
+ *
+ * The gap is wide on purpose, not a token deadband. `oceanField.js`'s wave
+ * surface sums four sine components (`0.9 * [1, 0.55, 0.3, 0.15]`, up to
+ * `MAX_WAVE_AMPLITUDE` = 1.8m of possible constructive overlap), and the
+ * character's own buoyancy response (see `_swimStep` in `controller.js`)
+ * lags well behind the fast components, so an idly floating character's
+ * depth-below-surface tracks close to the raw wave height itself — a
+ * forward simulation of an idle float against the real wave formula shows
+ * that depth alone commonly swings +/-1.5 to 1.8m with no input at all.
+ * A deadband of a few tenths of a metre (i.e. barely past the raw 0.3)
+ * gets crossed just as often as the raw threshold did — verified
+ * numerically, it barely moves the spurious-burst count. Only a deadband
+ * comfortably past the swell's typical range actually suppresses it, hence
+ * these wider numbers; a genuine player-driven dive still clears
+ * `DIVE_ENTER_DEPTH` in well under a second (swim acceleration reaches it
+ * in ~0.6s), so this costs a brief, acceptable delay on the entry splash in
+ * exchange for not firing on ambient bobbing.
+ */
+const DIVE_ENTER_DEPTH = 1.6;
+const DIVE_EXIT_DEPTH = -0.3;
+/** Minimum gap between splash bursts, as a second line of defence against
+ *  rapid re-triggering — belt and suspenders alongside the deadband above. */
+const SPLASH_RETRIGGER_SECONDS = 1.0;
+
 export class OceanContact {
     /**
      * @param {import("../character/controller.js").CharacterController} character
@@ -46,8 +77,22 @@ export class OceanContact {
     constructor(character, spray) {
         this.character = character;
         this.spray = spray || null;
+        /**
+         * Our own hysteretic dive/surface state, deliberately separate from
+         * `character.diving`. `diving` is a bare threshold (`groundY - 0.3`)
+         * with no deadband, and other systems (breath depletion, camera
+         * tint, wake gating) correctly want that raw, instantly-responsive
+         * signal. A splash burst does not: idle wave bobbing alone crosses
+         * a bare threshold repeatedly, which without a deadband here fires
+         * a dozen-odd spurious splash bursts over a couple of minutes of
+         * doing nothing. So `_wasDiving` tracks *our* enter/leave state,
+         * flipped only at the wider `DIVE_ENTER_DEPTH`/`DIVE_EXIT_DEPTH`
+         * depths above, not at every `character.diving` transition.
+         */
         this._wasDiving = false;
         this._bubbleAcc = 0;
+        /** Seconds since the last splash burst; gates `SPLASH_RETRIGGER_SECONDS`. */
+        this._sinceSplash = SPLASH_RETRIGGER_SECONDS;
     }
 
     /** @param {number} dt seconds */
@@ -56,9 +101,21 @@ export class OceanContact {
         const sp = this.spray;
         if (!sp) return;
 
-        if (c.diving !== this._wasDiving) {
-            this._splash(c.diving ? 18 : 12);
-            this._wasDiving = c.diving;
+        this._sinceSplash += dt;
+
+        // Depth below the local wave surface; positive when submerged. Same
+        // quantity `character.diving` thresholds at 0.3, but with a deadband
+        // around it so wave bobbing near the boundary can't retrigger us.
+        const depth = c.groundY - c.position.y;
+        const canFire = this._sinceSplash >= SPLASH_RETRIGGER_SECONDS;
+        if (!this._wasDiving && depth > DIVE_ENTER_DEPTH && canFire) {
+            this._splash(18);
+            this._wasDiving = true;
+            this._sinceSplash = 0;
+        } else if (this._wasDiving && depth < DIVE_EXIT_DEPTH && canFire) {
+            this._splash(12);
+            this._wasDiving = false;
+            this._sinceSplash = 0;
         }
 
         if (c.diving) {
@@ -98,10 +155,9 @@ export class OceanContact {
     }
 
     /**
-     * A single rising bubble grain. See the class doc for why `vy`/`drag`
-     * are what they are and not the naive "small vy, near-zero drag" or a
-     * negative-drag "sustained rise" — neither survives contact with the
-     * sim's actual vertical integration.
+     * A single rising bubble grain. Spawned with `noSettle` set, so it uses
+     * `SprayField`'s buoyant rise branch instead of the default fall — see
+     * the class doc above for why that's needed at all.
      */
     _bubble() {
         const c = this.character;
@@ -115,7 +171,8 @@ export class OceanContact {
             0.01 + Math.random() * 0.015,
             0.5 + Math.random() * 0.3,
             0,
-            1.1
+            1.1,
+            1 // noSettle: rise and pop at the surface, don't settle on it
         );
     }
 }
