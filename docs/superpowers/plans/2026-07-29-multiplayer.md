@@ -1,0 +1,1925 @@
+# Multiplayer Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Turn Snowflow into a shared-world multiplayer demo — up to 8 players in one auto-joined room, seeing each other's movement, spells, and terrain deformation — over a pure peer-to-peer WebRTC mesh with no backend server.
+
+**Architecture:** New code lives entirely under `src/net/`. Existing single-player systems (`Character`, `Figure`, the five spell modules, `DeformationField`) are reused as-is for rendering remote players — no duplication of rendering logic. The only touches to existing files are small, additive, opt-in hooks: a constructor `options` param on `Character` (palette override + shadow-casting toggle), and an `onCast` callback on `SpellSystem` (fires with the same params it already computes, for relay). Terrain marks (footprints, wakes, spell craters) are synced by relaying `DeformationField.brush()` calls verbatim, not by syncing the buffer — every peer replays the same stamps into its own local buffer. Remote avatars are driven by a "shadow controller" (a plain object shaped like `CharacterController`'s public fields) fed from interpolated network snapshots, handed straight into the existing `Character`/`Figure` update path.
+
+**Tech Stack:** PeerJS (WebRTC + free hosted signaling broker) for networking. Vitest (new devDependency) for unit-testing the pure logic modules (protocol validation, palette hashing, snapshot interpolation math) — everything touching WebGPU/WebRTC/Babylon.js stays manually verified, matching this project's existing lack of an automated test suite for rendering code.
+
+## Global Constraints
+
+- No server process of ours to run or maintain — PeerJS's public cloud broker is the only third-party dependency in the networking path.
+- One public default room, auto-joined on load, capped at 8 players; room-slot search capped at 5 attempts before falling back to solo play.
+- Remote shadow casters capped at 4 (by join order) to bound draw calls.
+- No voice/text chat, no anti-cheat beyond input clamping, no cross-room spectating, no reconnect/session resume, no persistence — see spec `docs/superpowers/specs/2026-07-29-multiplayer-design.md`.
+- All remote-sourced values are clamped before touching `DeformationField.brush()` or spell triggers.
+- Late joiners start with a blank local terrain — no buffer snapshot transfer.
+
+---
+
+## Task 1: `src/net/protocol.js` — message types and input validation
+
+**Files:**
+- Create: `src/net/protocol.js`
+- Test: `src/net/protocol.test.js`
+- Modify: `package.json` (add `peerjs`, `vitest` devDependency, `"test": "vitest run"` script)
+
+**Interfaces:**
+- Produces: `MSG` (object of message-type string constants), `clampBrush(args)`, `clampMotion(state)` — both pure functions, used by every later networking task to sanitize inbound data before it touches game state.
+
+- [ ] **Step 1: Install dependencies**
+
+```bash
+npm install peerjs
+npm install -D vitest
+```
+
+Then edit `package.json` scripts to add:
+```json
+"test": "vitest run"
+```
+
+- [ ] **Step 2: Write the failing tests**
+
+Create `src/net/protocol.test.js`:
+
+```js
+import { describe, it, expect } from "vitest";
+import { MSG, clampBrush, clampMotion } from "./protocol.js";
+
+describe("MSG", () => {
+    it("has one string constant per message type", () => {
+        expect(MSG.HELLO).toBe("hello");
+        expect(MSG.BYE).toBe("bye");
+        expect(MSG.MOTION).toBe("motion");
+        expect(MSG.BRUSH).toBe("brush");
+        expect(MSG.SPELL).toBe("spell");
+    });
+});
+
+describe("clampBrush", () => {
+    it("passes through an already-valid brush call", () => {
+        const args = [10, -4, 0.3, 0.2, 0.1, 0.9, 0, 1.2, 1.7, 0.85];
+        expect(clampBrush(args)).toEqual(args);
+    });
+
+    it("clamps radius, berm, compression, ice, elongation and edge to safe ranges", () => {
+        const args = [0, 0, 999, -5, -5, 5, 5, 0, 999, -5];
+        const out = clampBrush(args);
+        expect(out[2]).toBe(5);    // radius clamped to max 5
+        expect(out[3]).toBeGreaterThanOrEqual(-3); // depth clamped to [-3, 3]
+        expect(out[4]).toBe(0);    // berm clamped to [0, 3], negative -> 0
+        expect(out[5]).toBe(1);    // compression clamped to [0, 1]
+        expect(out[6]).toBe(1);    // ice clamped to [0, 1]
+        expect(out[8]).toBe(4);    // elongation clamped to [0.3, 4]
+        expect(out[9]).toBe(0);    // edge clamped to [0, 1]
+    });
+
+    it("rejects a non-finite or too-short payload by returning null", () => {
+        expect(clampBrush([1, 2, NaN, 4, 5, 6, 7, 8, 9, 10])).toBeNull();
+        expect(clampBrush([1, 2, 3])).toBeNull();
+        expect(clampBrush("not an array")).toBeNull();
+    });
+});
+
+describe("clampMotion", () => {
+    const valid = {
+        x: 12, y: 3, z: -8, vx: 1, vz: -2, ax: 0, az: 5,
+        facing: 1.2, surf: 0.5, lean: -0.3, carve: 0.2,
+        gaitPhase: 0.75, stepping: true, speed: 4.1, cast: 0.8,
+        cax: 0, cay: 0, caz: 1,
+    };
+
+    it("passes through an already-valid state", () => {
+        expect(clampMotion(valid)).toEqual(valid);
+    });
+
+    it("clamps 0..1 fields and wraps gaitPhase into [0, 1)", () => {
+        const out = clampMotion({ ...valid, surf: 4, cast: -2, gaitPhase: 1.75 });
+        expect(out.surf).toBe(1);
+        expect(out.cast).toBe(0);
+        expect(out.gaitPhase).toBeCloseTo(0.75, 5);
+    });
+
+    it("returns null for a malformed payload", () => {
+        expect(clampMotion({ ...valid, x: "nope" })).toBeNull();
+        expect(clampMotion(null)).toBeNull();
+    });
+});
+```
+
+- [ ] **Step 2b: Run tests to verify they fail**
+
+Run: `npx vitest run src/net/protocol.test.js`
+Expected: FAIL — `Cannot find module './protocol.js'`
+
+- [ ] **Step 3: Implement `src/net/protocol.js`**
+
+```js
+/**
+ * Wire message types and defensive validation for everything that crosses a
+ * peer connection.
+ *
+ * Every value coming off the network is untrusted input the same way a form
+ * field is: a misbehaving or buggy peer must not be able to push a brush
+ * radius or a cast value the local systems were never built to receive.
+ * These functions clamp to the same ranges the local single-player call
+ * sites already produce, and return `null` on anything malformed so the
+ * caller can drop the message outright.
+ */
+
+export const MSG = {
+    HELLO: "hello",
+    BYE: "bye",
+    MOTION: "motion",
+    BRUSH: "brush",
+    SPELL: "spell",
+};
+
+function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+function isFiniteNum(v) {
+    return typeof v === "number" && Number.isFinite(v);
+}
+
+/**
+ * Validate and clamp a `DeformationField.brush(...)` argument list.
+ * @param {any} args expected: [x, z, radius, depth, berm, compression, ice, yaw, elongation, edge]
+ * @returns {number[]|null}
+ */
+export function clampBrush(args) {
+    if (!Array.isArray(args) || args.length !== 10) return null;
+    for (let i = 0; i < args.length; i++) {
+        if (!isFiniteNum(args[i])) return null;
+    }
+    const [x, z, radius, depth, berm, compression, ice, yaw, elongation, edge] = args;
+    return [
+        x, z,
+        clamp(radius, 0, 5),
+        clamp(depth, -3, 3),
+        clamp(berm, 0, 3),
+        clamp(compression, 0, 1),
+        clamp(ice, 0, 1),
+        yaw,
+        clamp(elongation, 0.3, 4),
+        clamp(edge, 0, 1),
+    ];
+}
+
+/** Field names carried by a motion snapshot, and their clamp ranges (null = unclamped). */
+const MOTION_FIELDS = [
+    "x", "y", "z", "vx", "vz", "ax", "az",
+    "facing", "surf", "lean", "carve", "gaitPhase",
+    "stepping", "speed", "cast", "cax", "cay", "caz",
+];
+
+/**
+ * Validate and clamp a motion-state snapshot.
+ * @param {any} state
+ * @returns {object|null}
+ */
+export function clampMotion(state) {
+    if (!state || typeof state !== "object") return null;
+    for (let i = 0; i < MOTION_FIELDS.length; i++) {
+        const k = MOTION_FIELDS[i];
+        const v = state[k];
+        if (k === "stepping") {
+            if (typeof v !== "boolean") return null;
+        } else if (!isFiniteNum(v)) {
+            return null;
+        }
+    }
+    let gaitPhase = state.gaitPhase % 1;
+    if (gaitPhase < 0) gaitPhase += 1;
+    return {
+        x: state.x, y: state.y, z: state.z,
+        vx: state.vx, vz: state.vz,
+        ax: state.ax, az: state.az,
+        facing: state.facing,
+        surf: clamp(state.surf, 0, 1),
+        lean: clamp(state.lean, -1, 1),
+        carve: clamp(state.carve, -1, 1),
+        gaitPhase,
+        stepping: state.stepping,
+        speed: clamp(state.speed, 0, 40),
+        cast: clamp(state.cast, 0, 1),
+        cax: state.cax, cay: state.cay, caz: state.caz,
+    };
+}
+```
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `npx vitest run src/net/protocol.test.js`
+Expected: PASS (all 8 tests)
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add package.json package-lock.json src/net/protocol.js src/net/protocol.test.js
+git commit -m "Add net protocol constants and input validation"
+```
+
+---
+
+## Task 2: `src/net/palette.js` — deterministic per-peer character tint
+
+**Files:**
+- Modify: `src/character/character.js:58-68` (export `PALETTE`/`PARAMS`)
+- Create: `src/net/palette.js`
+- Test: `src/net/palette.test.js`
+
+**Interfaces:**
+- Consumes: `PALETTE`, `PARAMS` exported from `src/character/character.js`.
+- Produces: `paletteForPeer(peerId: string) => {albedo: Float32Array(32), params: Float32Array(32)}`, consumed by Task 4 (`Character` options) and Task 8 (`RemotePlayer`).
+
+- [ ] **Step 1: Export the base palette from character.js**
+
+In `src/character/character.js`, change:
+
+```js
+const PALETTE = [
+```
+
+to:
+
+```js
+export const PALETTE = [
+```
+
+and change:
+
+```js
+const PARAMS = [
+```
+
+to:
+
+```js
+export const PARAMS = [
+```
+
+- [ ] **Step 2: Write the failing tests**
+
+Create `src/net/palette.test.js`:
+
+```js
+import { describe, it, expect } from "vitest";
+import { paletteForPeer } from "./palette.js";
+
+describe("paletteForPeer", () => {
+    it("is deterministic for the same peer id", () => {
+        const a = paletteForPeer("peer-abc123");
+        const b = paletteForPeer("peer-abc123");
+        expect(Array.from(a.albedo)).toEqual(Array.from(b.albedo));
+        expect(Array.from(a.params)).toEqual(Array.from(b.params));
+    });
+
+    it("returns full-length arrays matching the base palette shape", () => {
+        const p = paletteForPeer("x");
+        expect(p.albedo.length).toBe(32);
+        expect(p.params.length).toBe(32);
+    });
+
+    it("shifts the hue differently for different peer ids", () => {
+        const a = paletteForPeer("alice");
+        const b = paletteForPeer("bob");
+        // Slot 0 (robe) red channel should differ between two arbitrary ids.
+        expect(a.albedo[0]).not.toBeCloseTo(b.albedo[0], 6);
+    });
+
+    it("keeps roughness/param channels untouched by the hue rotation", () => {
+        // The 4th float of each palette slot (index 3, 7, 11, ...) is
+        // roughness, not colour, and must survive unchanged.
+        const p = paletteForPeer("carol");
+        expect(p.albedo[3]).toBeCloseTo(0.80, 5); // PALETTE[0][3]
+    });
+});
+```
+
+- [ ] **Step 2b: Run tests to verify they fail**
+
+Run: `npx vitest run src/net/palette.test.js`
+Expected: FAIL — `Cannot find module './palette.js'`
+
+- [ ] **Step 3: Implement `src/net/palette.js`**
+
+```js
+/**
+ * Deterministic per-peer character tint.
+ *
+ * Every remote player renders through the same `Character` pipeline, so the
+ * only way to tell two people apart at a glance is colour. Hue-rotating the
+ * three garment colour slots (robe, mantle, trim) by an angle hashed from the
+ * peer id gives each player a stable, distinct tint without touching the
+ * shader or the roughness/param channels the lighting model depends on.
+ */
+
+import { PALETTE, PARAMS } from "../character/character.js";
+
+/** Slots that carry garment colour, hue-rotated for distinction. */
+const TINTED_SLOTS = [0, 1, 5];
+
+/** Cheap 32-bit string hash (FNV-1a), stable across runs and platforms. */
+function hashString(s) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+    }
+    return h >>> 0;
+}
+
+/** Rotate an RGB triple around the hue wheel by `angle` radians. */
+function rotateHue(r, g, b, angle) {
+    // Standard RGB hue-rotation matrix, built from a 1/3-turn rotation in the
+    // luminance-preserving plane.
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const oneMinusCos = 1 - cosA;
+    const k = oneMinusCos / 3;
+    const m00 = cosA + k, m01 = k - sinA / Math.sqrt(3), m02 = k + sinA / Math.sqrt(3);
+    const m10 = k + sinA / Math.sqrt(3), m11 = cosA + k, m12 = k - sinA / Math.sqrt(3);
+    const m20 = k - sinA / Math.sqrt(3), m21 = k + sinA / Math.sqrt(3), m22 = cosA + k;
+    return [
+        Math.max(0, m00 * r + m01 * g + m02 * b),
+        Math.max(0, m10 * r + m11 * g + m12 * b),
+        Math.max(0, m20 * r + m21 * g + m22 * b),
+    ];
+}
+
+/**
+ * @param {string} peerId
+ * @returns {{albedo: Float32Array, params: Float32Array}}
+ */
+export function paletteForPeer(peerId) {
+    const hash = hashString(String(peerId));
+    const angle = (hash % 360) * (Math.PI / 180);
+
+    const albedo = new Float32Array(32);
+    const params = new Float32Array(32);
+
+    for (let i = 0; i < 8; i++) {
+        const src = PALETTE[i];
+        if (TINTED_SLOTS.includes(i)) {
+            const [r, g, b] = rotateHue(src[0], src[1], src[2], angle);
+            albedo[i * 4] = r;
+            albedo[i * 4 + 1] = g;
+            albedo[i * 4 + 2] = b;
+        } else {
+            albedo[i * 4] = src[0];
+            albedo[i * 4 + 1] = src[1];
+            albedo[i * 4 + 2] = src[2];
+        }
+        albedo[i * 4 + 3] = src[3];
+
+        const p = PARAMS[i];
+        for (let k = 0; k < 4; k++) params[i * 4 + k] = p[k];
+    }
+
+    return { albedo, params };
+}
+```
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `npx vitest run src/net/palette.test.js`
+Expected: PASS (all 4 tests)
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/character/character.js src/net/palette.js src/net/palette.test.js
+git commit -m "Add deterministic per-peer character palette"
+```
+
+---
+
+## Task 3: `src/net/interp.js` — snapshot interpolation math
+
+**Files:**
+- Create: `src/net/interp.js`
+- Test: `src/net/interp.test.js`
+
+**Interfaces:**
+- Produces: `lerpAngle(a, b, t)`, `lerpGaitPhase(a, b, t)`, `lerpSnapshot(snapA, snapB, t)` — consumed by Task 8 (`RemotePlayer`'s interpolation buffer). A "snapshot" is a `clampMotion()`-shaped object (see Task 1) plus a `recvTime` field stamped by the receiver (added in Task 7, not here — this module only interpolates the motion fields).
+
+- [ ] **Step 1: Write the failing tests**
+
+Create `src/net/interp.test.js`:
+
+```js
+import { describe, it, expect } from "vitest";
+import { lerpAngle, lerpGaitPhase, lerpSnapshot } from "./interp.js";
+
+describe("lerpAngle", () => {
+    it("interpolates linearly across a small gap", () => {
+        expect(lerpAngle(0, 1, 0.5)).toBeCloseTo(0.5, 5);
+    });
+
+    it("takes the shortest path across the wrap boundary", () => {
+        const a = Math.PI - 0.1;
+        const b = -Math.PI + 0.1;
+        const mid = lerpAngle(a, b, 0.5);
+        // Shortest path crosses PI; the midpoint should be near +/-PI, not 0.
+        expect(Math.abs(Math.abs(mid) - Math.PI)).toBeLessThan(0.05);
+    });
+});
+
+describe("lerpGaitPhase", () => {
+    it("interpolates linearly within one cycle", () => {
+        expect(lerpGaitPhase(0.2, 0.6, 0.5)).toBeCloseTo(0.4, 5);
+    });
+
+    it("wraps the short way across the 0/1 boundary", () => {
+        // From 0.9 to 0.1 the short way is forward through 1.0 -> 0.0 -> 0.1,
+        // not backward through the whole cycle.
+        const mid = lerpGaitPhase(0.9, 0.1, 0.5);
+        expect(mid).toBeCloseTo(0.0, 1);
+    });
+});
+
+describe("lerpSnapshot", () => {
+    const a = {
+        x: 0, y: 0, z: 0, vx: 0, vz: 0, ax: 0, az: 0,
+        facing: 0, surf: 0, lean: -1, carve: 0, gaitPhase: 0,
+        stepping: true, speed: 0, cast: 0, cax: 0, cay: 0, caz: 1,
+    };
+    const b = {
+        x: 10, y: 2, z: -4, vx: 2, vz: 4, ax: 0, az: 0,
+        facing: 1, surf: 1, lean: 1, carve: 1, gaitPhase: 0.5,
+        stepping: false, speed: 5, cast: 1, cax: 1, cay: 0, caz: 0,
+    };
+
+    it("lerps numeric fields componentwise", () => {
+        const out = lerpSnapshot(a, b, 0.5);
+        expect(out.x).toBeCloseTo(5, 5);
+        expect(out.y).toBeCloseTo(1, 5);
+        expect(out.speed).toBeCloseTo(2.5, 5);
+        expect(out.cast).toBeCloseTo(0.5, 5);
+    });
+
+    it("takes discrete fields from the later snapshot", () => {
+        const out = lerpSnapshot(a, b, 0.5);
+        expect(out.stepping).toBe(false);
+    });
+
+    it("returns snapA unchanged at t=0 and snapB unchanged at t=1", () => {
+        expect(lerpSnapshot(a, b, 0).x).toBe(0);
+        expect(lerpSnapshot(a, b, 1).x).toBe(10);
+    });
+});
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `npx vitest run src/net/interp.test.js`
+Expected: FAIL — `Cannot find module './interp.js'`
+
+- [ ] **Step 3: Implement `src/net/interp.js`**
+
+```js
+/**
+ * Interpolation between two received motion snapshots.
+ *
+ * Remote motion arrives at ~15-20 Hz over an unreliable channel; rendering it
+ * directly would show up as a stutter every render frame between packets.
+ * Renderers instead sample a point on the segment between the last two
+ * snapshots, `interp` seconds behind "now" — this module is the sampling
+ * math, independent of where the snapshots came from or how old they are.
+ */
+
+/** Shortest-path interpolation between two angles, radians. */
+export function lerpAngle(a, b, t) {
+    let d = b - a;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    return a + d * t;
+}
+
+/** Shortest-path interpolation between two gait phases, wrapped to [0, 1). */
+export function lerpGaitPhase(a, b, t) {
+    let d = b - a;
+    while (d > 0.5) d -= 1;
+    while (d < -0.5) d += 1;
+    let out = a + d * t;
+    out %= 1;
+    if (out < 0) out += 1;
+    return out;
+}
+
+function lerp(a, b, t) {
+    return a + (b - a) * t;
+}
+
+/**
+ * @param {object} snapA earlier snapshot (clampMotion shape)
+ * @param {object} snapB later snapshot (clampMotion shape)
+ * @param {number} t 0..1
+ */
+export function lerpSnapshot(snapA, snapB, t) {
+    return {
+        x: lerp(snapA.x, snapB.x, t),
+        y: lerp(snapA.y, snapB.y, t),
+        z: lerp(snapA.z, snapB.z, t),
+        vx: lerp(snapA.vx, snapB.vx, t),
+        vz: lerp(snapA.vz, snapB.vz, t),
+        ax: lerp(snapA.ax, snapB.ax, t),
+        az: lerp(snapA.az, snapB.az, t),
+        facing: lerpAngle(snapA.facing, snapB.facing, t),
+        surf: lerp(snapA.surf, snapB.surf, t),
+        lean: lerp(snapA.lean, snapB.lean, t),
+        carve: lerp(snapA.carve, snapB.carve, t),
+        gaitPhase: lerpGaitPhase(snapA.gaitPhase, snapB.gaitPhase, t),
+        // Discrete/boolean fields aren't meaningfully interpolatable — the
+        // later snapshot is always the more current truth.
+        stepping: snapB.stepping,
+        speed: lerp(snapA.speed, snapB.speed, t),
+        cast: lerp(snapA.cast, snapB.cast, t),
+        cax: lerp(snapA.cax, snapB.cax, t),
+        cay: lerp(snapA.cay, snapB.cay, t),
+        caz: lerp(snapA.caz, snapB.caz, t),
+    };
+}
+```
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `npx vitest run src/net/interp.test.js`
+Expected: PASS (all 6 tests)
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/net/interp.js src/net/interp.test.js
+git commit -m "Add snapshot interpolation math for remote motion"
+```
+
+---
+
+## Task 4: `Character` accepts palette override and shadow-casting toggle
+
+**Files:**
+- Modify: `src/character/character.js:95-190` (constructor)
+
+**Interfaces:**
+- Consumes: `paletteForPeer()` output shape from Task 2 (`{albedo, params}`), each a `Float32Array(32)`.
+- Produces: `new Character(scene, terrain, sky, shadows, controller, options)` where `options` is optional: `{palette?: {albedo, params}, castsShadows?: boolean}`. Existing 5-arg call sites (single-player, `main.js:132`) are unaffected — `options` defaults to `{}`, `castsShadows` defaults to `true`, matching current behavior exactly.
+
+- [ ] **Step 1: Change the constructor signature and palette assignment**
+
+In `src/character/character.js`, change:
+
+```js
+    constructor(scene, terrain, sky, shadows, controller) {
+        this.scene = scene;
+        this.terrain = terrain;
+        this.sky = sky;
+        this.shadows = shadows;
+        this.controller = controller;
+```
+
+to:
+
+```js
+    constructor(scene, terrain, sky, shadows, controller, options) {
+        this.scene = scene;
+        this.terrain = terrain;
+        this.sky = sky;
+        this.shadows = shadows;
+        this.controller = controller;
+        const opts = options || {};
+        this._castsShadows = opts.castsShadows !== false;
+```
+
+Then change:
+
+```js
+        // ---- palette ------------------------------------------------------
+        this._matAlbedo = new Float32Array(32);
+        this._matParams = new Float32Array(32);
+        for (let i = 0; i < 8; i++) {
+            for (let k = 0; k < 4; k++) {
+                this._matAlbedo[i * 4 + k] = PALETTE[i][k];
+                this._matParams[i * 4 + k] = PARAMS[i][k];
+            }
+        }
+```
+
+to:
+
+```js
+        // ---- palette ------------------------------------------------------
+        if (opts.palette) {
+            this._matAlbedo = opts.palette.albedo;
+            this._matParams = opts.palette.params;
+        } else {
+            this._matAlbedo = new Float32Array(32);
+            this._matParams = new Float32Array(32);
+            for (let i = 0; i < 8; i++) {
+                for (let k = 0; k < 4; k++) {
+                    this._matAlbedo[i * 4 + k] = PALETTE[i][k];
+                    this._matParams[i * 4 + k] = PARAMS[i][k];
+                }
+            }
+        }
+```
+
+- [ ] **Step 2: Gate shadow-caster registration**
+
+Change:
+
+```js
+        /** @type {ShaderMaterial[]} */
+        this._depthMats = [];
+        shadows.registerCaster(
+            this.bodyMesh, (c) => this._makeDepthMaterial("charDepth", c, false), CHAR_CASCADES
+        );
+        shadows.registerCaster(
+            this.clothMesh, (c) => this._makeDepthMaterial("clothDepth", c, true), CHAR_CASCADES
+        );
+```
+
+to:
+
+```js
+        /** @type {ShaderMaterial[]} */
+        this._depthMats = [];
+        if (this._castsShadows) {
+            shadows.registerCaster(
+                this.bodyMesh, (c) => this._makeDepthMaterial("charDepth", c, false), CHAR_CASCADES
+            );
+            shadows.registerCaster(
+                this.clothMesh, (c) => this._makeDepthMaterial("clothDepth", c, true), CHAR_CASCADES
+            );
+        }
+```
+
+`warmUp()` already iterates `this._depthMats`, which stays empty when `castsShadows` is false, so no further change is needed there.
+
+- [ ] **Step 3: Manual regression check**
+
+Run: `npm run dev`, open `http://localhost:5173/` in a browser.
+Expected: the character renders exactly as before — same colours, same shadow under the feet. This confirms the 5-arg call site in `main.js` (unchanged by this task) still gets default behavior.
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add src/character/character.js
+git commit -m "Let Character accept a palette override and opt out of shadow casting"
+```
+
+---
+
+## Task 5: `SpellSystem` gains an `onCast` relay hook
+
+**Files:**
+- Modify: `src/spells/spellSystem.js`
+
+**Interfaces:**
+- Produces: `spellSystem.onCast: ((key: number, params: object) => void) | null`, called once per discrete cast/hold-transition with exactly the params needed to reproduce the effect remotely (matches the payload shapes documented in the design spec's Data flow section). `null` by default — zero behavior change for single-player.
+
+- [ ] **Step 1: Add the hook field**
+
+In the constructor (`src/spells/spellSystem.js`), after:
+
+```js
+        /** Console override for the Ribbon hold. */
+        this.debugRibbon = false;
+```
+
+add:
+
+```js
+        /**
+         * Fired once per discrete cast or hold-state transition, with the
+         * exact params the trigger used — the relay point for multiplayer.
+         * `null` in single-player; set by `net/sync.js` when connected.
+         * @type {((key: number, params: object) => void)|null}
+         */
+        this.onCast = null;
+```
+
+- [ ] **Step 2: Fire it from `holdRibbon`**
+
+Change:
+
+```js
+    /** @param {boolean} held */
+    holdRibbon(held) {
+        if (held) {
+            if (!this.ribbon.held) {
+                this.ribbon.trigger();
+                this._lastCast = this._time;
+            }
+        } else if (this.ribbon.held) {
+            this.ribbon.release();
+        }
+    }
+```
+
+to:
+
+```js
+    /** @param {boolean} held */
+    holdRibbon(held) {
+        if (held) {
+            if (!this.ribbon.held) {
+                this.ribbon.trigger();
+                this._lastCast = this._time;
+                if (this.onCast) this.onCast(2, { event: "hold_start" });
+            }
+        } else if (this.ribbon.held) {
+            this.ribbon.release();
+            if (this.onCast) this.onCast(2, { event: "release" });
+        }
+    }
+```
+
+- [ ] **Step 3: Fire it from `cast()`**
+
+Change the `key === 1` branch:
+
+```js
+        if (key === 1) {
+            // Flat aim: the crescent runs along the ground, so a camera pointed
+            // at the sky must not launch it into the air.
+            const fl = Math.hypot(this.aim.x, this.aim.z) || 1;
+            this.sweep.trigger(this.aim.x / fl, this.aim.z / fl);
+            rig.addTrauma(0.12);
+            return;
+        }
+```
+
+to:
+
+```js
+        if (key === 1) {
+            // Flat aim: the crescent runs along the ground, so a camera pointed
+            // at the sky must not launch it into the air.
+            const fl = Math.hypot(this.aim.x, this.aim.z) || 1;
+            const ax = this.aim.x / fl, az = this.aim.z / fl;
+            this.sweep.trigger(ax, az);
+            rig.addTrauma(0.12);
+            if (this.onCast) this.onCast(1, { ax, az });
+            return;
+        }
+```
+
+Change the `key === 3 || key === 4` branch:
+
+```js
+            if (key === 3) this.bloom.trigger(_aim[0], _aim[1], _aim[2]);
+            else this.crystallize.trigger(_aim[0], _aim[1], _aim[2]);
+            return;
+```
+
+to:
+
+```js
+            if (key === 3) this.bloom.trigger(_aim[0], _aim[1], _aim[2]);
+            else this.crystallize.trigger(_aim[0], _aim[1], _aim[2]);
+            if (this.onCast) this.onCast(key, { x: _aim[0], y: _aim[1], z: _aim[2] });
+            return;
+```
+
+Change the `key === 5` branch:
+
+```js
+        if (key === 5) {
+            this.vortex.trigger();
+            rig.addTrauma(0.10);
+        }
+```
+
+to:
+
+```js
+        if (key === 5) {
+            this.vortex.trigger();
+            rig.addTrauma(0.10);
+            if (this.onCast) this.onCast(5, {});
+        }
+```
+
+- [ ] **Step 4: Manual verification**
+
+Run: `npm run dev`, open the browser console, and run:
+
+```js
+SNOWFLOW.spells.onCast = (key, params) => console.log("cast", key, params);
+```
+
+Cast each spell (keys 1-5; hold and release key 2). Expected console output, one line per cast:
+- `cast 1 {ax: ..., az: ...}` (Sweep)
+- `cast 2 {event: "hold_start"}` then `cast 2 {event: "release"}` (Ribbon)
+- `cast 3 {x: ..., y: ..., z: ...}` (Bloom)
+- `cast 4 {x: ..., y: ..., z: ...}` (Crystallise)
+- `cast 5 {}` (Vortex)
+
+Confirm the spells still visibly fire exactly as before — this hook is observation-only.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/spells/spellSystem.js
+git commit -m "Add onCast relay hook to SpellSystem"
+```
+
+---
+
+## Task 6: `src/net/peerRoom.js` — room bootstrap and connection lifecycle
+
+**Files:**
+- Create: `src/net/peerRoom.js`
+
+**Interfaces:**
+- Consumes: the `peerjs` package (`Peer`, `DataConnection` — installed in Task 1).
+- Produces: `class PeerRoom` with:
+  - `constructor({roomPrefix = "snowflow-room-", maxSlots = 5, maxPeers = 8})`
+  - `async connect()` — resolves once bootstrap finishes (as anchor or as a joined member), or rejects with `Error("solo")` if every slot is full/unreachable.
+  - `broadcastEvent(type, payload)` / `broadcastState(payload)` — send to every connected peer over the reliable/unreliable channel respectively.
+  - `sendEvent(peerId, type, payload)` — reliable, to one peer.
+  - Callback fields the caller sets before/after `connect()`: `onPeerJoined(peerId)`, `onPeerLeft(peerId)`, `onEvent(peerId, type, payload)`, `onState(peerId, payload)`.
+  - `get selfId()`, `get memberIds()` (array, excludes self).
+  - `dispose()`.
+
+- [ ] **Step 1: Implement `src/net/peerRoom.js`**
+
+```js
+/**
+ * Room bootstrap and P2P mesh over PeerJS, with no server of our own.
+ *
+ * WebRTC still needs a signaling step before two peers can talk directly;
+ * PeerJS's public cloud broker provides that. Room *membership* discovery has
+ * no server to ask, so it is solved with a well-known-id trick: the first
+ * client to register under a fixed id (`snowflow-room-0`) becomes that room's
+ * anchor — not an authority over game state, just a rendezvous point new
+ * joiners connect to in order to learn who else is here.
+ *
+ * Every peer pair gets two independent DataConnections: `events` (reliable,
+ * ordered — brush stamps, spell casts, join/leave) and `state` (unreliable,
+ * unordered — continuous motion, ~15-20 Hz, where the next packet always
+ * supersedes a dropped one).
+ */
+
+import Peer from "peerjs";
+
+const CONNECT_TIMEOUT_MS = 6000;
+
+export class PeerRoom {
+    constructor(opts) {
+        opts = opts || {};
+        this.roomPrefix = opts.roomPrefix || "snowflow-room-";
+        this.maxSlots = opts.maxSlots || 5;
+        this.maxPeers = opts.maxPeers || 8;
+
+        /** @type {Peer|null} */
+        this.peer = null;
+        this.isAnchor = false;
+        this.roomId = null;
+        /** @type {Map<string, {events: any, state: any}>} */
+        this._conns = new Map();
+
+        this.onPeerJoined = null;
+        this.onPeerLeft = null;
+        this.onEvent = null;
+        this.onState = null;
+    }
+
+    get selfId() {
+        return this.peer ? this.peer.id : null;
+    }
+
+    get memberIds() {
+        return Array.from(this._conns.keys());
+    }
+
+    /** @returns {Promise<void>} resolves once bootstrapped; rejects Error("solo") on failure. */
+    async connect() {
+        for (let slot = 0; slot < this.maxSlots; slot++) {
+            const roomId = this.roomPrefix + slot;
+            const outcome = await this._tryAnchor(roomId);
+            if (outcome === "anchored") {
+                this.roomId = roomId;
+                this.isAnchor = true;
+                return;
+            }
+            if (outcome === "joined") {
+                this.roomId = roomId;
+                this.isAnchor = false;
+                return;
+            }
+            // "full" or "unreachable" -> try the next slot.
+        }
+        throw new Error("solo");
+    }
+
+    /**
+     * Try to become the anchor of `roomId`. If the id is taken, join as a
+     * client instead. Returns "anchored", "joined", or "full"/"unreachable".
+     */
+    async _tryAnchor(roomId) {
+        let peer;
+        try {
+            peer = new Peer(roomId);
+        } catch {
+            return "unreachable";
+        }
+
+        const claimed = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(false), CONNECT_TIMEOUT_MS);
+            peer.once("open", () => {
+                clearTimeout(timer);
+                resolve(true);
+            });
+            peer.once("error", (err) => {
+                clearTimeout(timer);
+                resolve(err && err.type === "unavailable-id" ? "taken" : false);
+            });
+        });
+
+        if (claimed === true) {
+            this.peer = peer;
+            this._wireIncoming();
+            return "anchored";
+        }
+
+        peer.destroy();
+        if (claimed !== "taken") return "unreachable";
+
+        return this._joinAsClient(roomId);
+    }
+
+    /** Join an existing room by connecting to its anchor and requesting the member list. */
+    async _joinAsClient(anchorId) {
+        let peer;
+        try {
+            peer = new Peer();
+        } catch {
+            return "unreachable";
+        }
+
+        const opened = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(false), CONNECT_TIMEOUT_MS);
+            peer.once("open", () => { clearTimeout(timer); resolve(true); });
+            peer.once("error", () => { clearTimeout(timer); resolve(false); });
+        });
+        if (!opened) { peer.destroy(); return "unreachable"; }
+
+        this.peer = peer;
+        this._wireIncoming();
+
+        const anchorEvents = peer.connect(anchorId, { reliable: true, label: "events" });
+        const helloResult = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(null), CONNECT_TIMEOUT_MS);
+            anchorEvents.once("open", () => {
+                anchorEvents.send({ type: "hello", from: peer.id });
+            });
+            anchorEvents.once("data", (msg) => {
+                clearTimeout(timer);
+                resolve(msg);
+            });
+            anchorEvents.once("error", () => { clearTimeout(timer); resolve(null); });
+        });
+
+        if (!helloResult) return "unreachable";
+        if (helloResult.type === "full") return "full";
+        if (helloResult.type !== "welcome") return "unreachable";
+
+        this._conns.set(anchorId, { events: anchorEvents, state: null });
+        this._attachEvents(anchorId, anchorEvents);
+        this._openStateChannel(anchorId);
+        if (this.onPeerJoined) this.onPeerJoined(anchorId);
+
+        // Connect to every other member the anchor told us about.
+        for (const memberId of helloResult.members) {
+            if (memberId === peer.id || memberId === anchorId) continue;
+            this._connectToPeer(memberId);
+        }
+        return "joined";
+    }
+
+    /** Anchor-side: react to incoming connections (both roles use this). */
+    _wireIncoming() {
+        this.peer.on("connection", (conn) => {
+            if (conn.label === "state") {
+                const existing = this._conns.get(conn.peer) || { events: null, state: null };
+                existing.state = conn;
+                this._conns.set(conn.peer, existing);
+                conn.on("data", (msg) => {
+                    if (this.onState) this.onState(conn.peer, msg);
+                });
+                return;
+            }
+
+            // "events" connection — may be a brand-new joiner (anchor role only).
+            conn.on("data", (msg) => {
+                if (this.isAnchor && msg && msg.type === "hello") {
+                    if (this._conns.size >= this.maxPeers) {
+                        conn.send({ type: "full" });
+                        return;
+                    }
+                    const members = Array.from(this._conns.keys());
+                    conn.send({ type: "welcome", members });
+                    this._conns.set(conn.peer, { events: conn, state: null });
+                    this._attachEvents(conn.peer, conn);
+                    this._openStateChannel(conn.peer);
+                    if (this.onPeerJoined) this.onPeerJoined(conn.peer);
+                    return;
+                }
+                if (this.onEvent) this.onEvent(conn.peer, msg.type, msg.payload);
+            });
+            conn.on("close", () => this._handlePeerLeft(conn.peer));
+
+            if (!this._conns.has(conn.peer)) {
+                this._conns.set(conn.peer, { events: conn, state: null });
+            }
+        });
+    }
+
+    /** Open a direct connection to a fellow member discovered via the anchor's member list. */
+    _connectToPeer(peerId) {
+        const events = this.peer.connect(peerId, { reliable: true, label: "events" });
+        events.once("open", () => {
+            this._conns.set(peerId, { events, state: this._conns.get(peerId)?.state || null });
+            this._attachEvents(peerId, events);
+            this._openStateChannel(peerId);
+            if (this.onPeerJoined) this.onPeerJoined(peerId);
+        });
+    }
+
+    _openStateChannel(peerId) {
+        const state = this.peer.connect(peerId, {
+            reliable: false,
+            label: "state",
+            dcInit: { ordered: false, maxRetransmits: 0 },
+        });
+        state.on("data", (msg) => {
+            if (this.onState) this.onState(peerId, msg);
+        });
+        const entry = this._conns.get(peerId) || { events: null, state: null };
+        entry.state = state;
+        this._conns.set(peerId, entry);
+    }
+
+    _attachEvents(peerId, conn) {
+        conn.on("data", (msg) => {
+            if (msg && msg.type === "hello") return; // handled in _wireIncoming for the anchor
+            if (this.onEvent) this.onEvent(peerId, msg.type, msg.payload);
+        });
+        conn.on("close", () => this._handlePeerLeft(peerId));
+    }
+
+    _handlePeerLeft(peerId) {
+        if (!this._conns.has(peerId)) return;
+        this._conns.delete(peerId);
+        if (this.onPeerLeft) this.onPeerLeft(peerId);
+        this._maybeBecomeAnchor(peerId);
+    }
+
+    /**
+     * If the departing peer was this room's anchor, the remaining member with
+     * the lexicographically lowest id re-registers under the well-known room
+     * id — this only matters for accepting *new* joiners; the existing mesh
+     * keeps working regardless, since it was never routed through the anchor.
+     */
+    _maybeBecomeAnchor(departedId) {
+        if (departedId !== this.roomId) return; // anchor's peer id == the room id
+        const candidates = [this.selfId, ...this.memberIds].sort();
+        if (candidates[0] !== this.selfId) return;
+        const anchor = new Peer(this.roomId);
+        anchor.once("open", () => {
+            this.isAnchor = true;
+            // Route future incoming connections through the new anchor peer.
+            this.peer = anchor;
+            this._wireIncoming();
+        });
+        anchor.once("error", () => anchor.destroy());
+    }
+
+    broadcastEvent(type, payload) {
+        for (const { events } of this._conns.values()) {
+            if (events && events.open) events.send({ type, payload });
+        }
+    }
+
+    broadcastState(payload) {
+        for (const { state } of this._conns.values()) {
+            if (state && state.open) state.send(payload);
+        }
+    }
+
+    sendEvent(peerId, type, payload) {
+        const entry = this._conns.get(peerId);
+        if (entry && entry.events && entry.events.open) entry.events.send({ type, payload });
+    }
+
+    dispose() {
+        for (const { events, state } of this._conns.values()) {
+            events && events.close();
+            state && state.close();
+        }
+        this._conns.clear();
+        if (this.peer) this.peer.destroy();
+    }
+}
+```
+
+- [ ] **Step 2: Manual two-tab verification**
+
+Run: `npm run dev`. Open `http://localhost:5173/` in two separate browser tabs (not the same tab twice — each needs its own `Peer`), with the devtools console open in both.
+
+In tab 1's console:
+```js
+const room1 = new (await import("/src/net/peerRoom.js")).PeerRoom();
+room1.onPeerJoined = (id) => console.log("tab1: joined by", id);
+await room1.connect();
+console.log("tab1 anchor:", room1.isAnchor, "room:", room1.roomId, "self:", room1.selfId);
+```
+Expected: `tab1 anchor: true room: snowflow-room-0 self: snowflow-room-0`.
+
+In tab 2's console:
+```js
+const room2 = new (await import("/src/net/peerRoom.js")).PeerRoom();
+room2.onPeerJoined = (id) => console.log("tab2: joined by", id);
+await room2.connect();
+console.log("tab2 anchor:", room2.isAnchor, "room:", room2.roomId, "members:", room2.memberIds);
+```
+Expected: `tab2 anchor: false room: snowflow-room-0 members: ["snowflow-room-0"]`, and tab 1's console logs `tab1: joined by <tab2's random id>`.
+
+Then in tab 1: `room1.broadcastEvent("test", {hi: 1})`. Expected in tab 2 (after setting `room2.onEvent = (id, type, payload) => console.log("tab2 got", type, payload, "from", id)` beforehand): `tab2 got test {hi: 1} from snowflow-room-0`.
+
+Close tab 1. Expected in tab 2's console: `tab2: peer left` (wire this via `room2.onPeerLeft = id => console.log("tab2: peer left", id)` before closing) — confirms disconnect detection.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/net/peerRoom.js
+git commit -m "Add PeerRoom: serverless room bootstrap over PeerJS"
+```
+
+---
+
+## Task 7: `src/net/sync.js` — outbound relay and inbound dispatch
+
+**Files:**
+- Create: `src/net/sync.js`
+
+**Interfaces:**
+- Consumes: `PeerRoom` (Task 6), `MSG`/`clampBrush`/`clampMotion` (Task 1), `paletteForPeer` (Task 2).
+- Produces: `class NetSync` with:
+  - `constructor(peerRoom)`
+  - `wrapDeform(deformField)` — returns `{brush: (...args) => void}`; calling `.brush(...)` calls through to the real `deformField.brush(...)` AND relays the call.
+  - `relaySpell(key, params)` — call from `spells.onCast`.
+  - `maybeSendMotion(dt, controller)` — call once per frame; internally throttles to ~18 Hz.
+  - Callback fields set by the caller (Task 8/9 wire these): `onPeerJoined(peerId, palette)`, `onPeerLeft(peerId)`, `onMotion(peerId, motionSnapshot)`, `onBrush(peerId, brushArgs)`, `onSpell(peerId, key, params)`.
+
+- [ ] **Step 1: Implement `src/net/sync.js`**
+
+```js
+/**
+ * Outbound relay of local state, inbound dispatch of received state.
+ *
+ * This is the only place that knows both "what PeerRoom message types exist"
+ * and "what the game systems expect" — everything upstream (main.js) just
+ * sees a small callback surface and two methods to call once a frame.
+ */
+
+import { MSG, clampBrush, clampMotion } from "./protocol.js";
+import { paletteForPeer } from "./palette.js";
+
+/** Outbound motion rate, Hz. Unreliable channel, so the next packet always supersedes a lost one. */
+const MOTION_HZ = 18;
+
+export class NetSync {
+    /** @param {import("./peerRoom.js").PeerRoom} peerRoom */
+    constructor(peerRoom) {
+        this.room = peerRoom;
+        this._motionAccum = 0;
+
+        this.onPeerJoined = null;
+        this.onPeerLeft = null;
+        this.onMotion = null;
+        this.onBrush = null;
+        this.onSpell = null;
+
+        peerRoom.onPeerJoined = (peerId) => {
+            if (this.onPeerJoined) this.onPeerJoined(peerId, paletteForPeer(peerId));
+        };
+        peerRoom.onPeerLeft = (peerId) => {
+            if (this.onPeerLeft) this.onPeerLeft(peerId);
+        };
+        peerRoom.onState = (peerId, payload) => {
+            const motion = clampMotion(payload);
+            if (motion && this.onMotion) this.onMotion(peerId, motion);
+        };
+        peerRoom.onEvent = (peerId, type, payload) => {
+            if (type === MSG.BRUSH) {
+                const brush = clampBrush(payload);
+                if (brush && this.onBrush) this.onBrush(peerId, brush);
+            } else if (type === MSG.SPELL) {
+                if (payload && typeof payload.key === "number" && this.onSpell) {
+                    this.onSpell(peerId, payload.key, payload.params || {});
+                }
+            }
+        };
+    }
+
+    /**
+     * @param {import("../terrain/deformation.js").DeformationField} deformField
+     * @returns {{brush: (...args:number[]) => void}}
+     */
+    wrapDeform(deformField) {
+        return {
+            brush: (...args) => {
+                deformField.brush(...args);
+                this.room.broadcastEvent(MSG.BRUSH, args);
+            },
+        };
+    }
+
+    /** @param {number} key @param {object} params */
+    relaySpell(key, params) {
+        this.room.broadcastEvent(MSG.SPELL, { key, params });
+    }
+
+    /**
+     * @param {number} dt
+     * @param {import("../character/controller.js").CharacterController} ch
+     */
+    maybeSendMotion(dt, ch) {
+        this._motionAccum += dt;
+        if (this._motionAccum < 1 / MOTION_HZ) return;
+        this._motionAccum = 0;
+        this.room.broadcastState({
+            x: ch.position.x, y: ch.position.y, z: ch.position.z,
+            vx: ch.velocity.x, vz: ch.velocity.z,
+            ax: ch.acceleration.x, az: ch.acceleration.z,
+            facing: ch.facing, surf: ch.surf, lean: ch.lean, carve: ch.carve,
+            gaitPhase: ch.gaitPhase, stepping: ch.stepping, speed: ch.speed,
+            cast: ch.cast, cax: ch.castAimX, cay: ch.castAimY, caz: ch.castAimZ,
+        });
+    }
+}
+```
+
+- [ ] **Step 2: Manual two-tab verification**
+
+Run: `npm run dev`, open two tabs as in Task 6. In each tab's console:
+
+```js
+const { PeerRoom } = await import("/src/net/peerRoom.js");
+const { NetSync } = await import("/src/net/sync.js");
+const room = new PeerRoom();
+const sync = new NetSync(room);
+sync.onPeerJoined = (id, pal) => console.log("joined:", id, "albedo[0..2]:", pal.albedo.slice(0, 3));
+sync.onMotion = (id, m) => console.log("motion from", id, m.x, m.z);
+sync.onBrush = (id, args) => console.log("brush from", id, args);
+sync.onSpell = (id, key, params) => console.log("spell from", id, key, params);
+await room.connect();
+```
+
+Then in tab 1: `sync.maybeSendMotion(1, {position:{x:5,y:0,z:2}, velocity:{x:0,z:0}, acceleration:{x:0,z:0}, facing:0, surf:0, lean:0, carve:0, gaitPhase:0, stepping:true, speed:0, cast:0, castAimX:0, castAimY:0, castAimZ:1});` (passing `dt=1` forces it past the throttle). Expected in tab 2: `motion from <tab1 id> 5 2`.
+
+In tab 1: `sync.wrapDeform({brush: (...a) => console.log("local brush", a)}).brush(1,2,0.3,0.1,0.1,0.5,0,0,1,1);`. Expected: `local brush [1,2,0.3,...]` in tab 1, and `brush from <tab1 id> [1,2,0.3,...]` in tab 2.
+
+In tab 1: `sync.relaySpell(3, {x:1,y:2,z:3});`. Expected in tab 2: `spell from <tab1 id> 3 {x:1,y:2,z:3}`.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/net/sync.js
+git commit -m "Add NetSync: relay local state, dispatch remote state"
+```
+
+---
+
+## Task 8: `src/net/remotePlayers.js` — remote avatar rendering
+
+**Files:**
+- Create: `src/net/remotePlayers.js`
+
+**Interfaces:**
+- Consumes: `Character` (Task 4's options param), `Figure`'s public fields (read-only, unmodified), `Sweep`/`Ribbon`/`Bloom`/`Crystallize`/`Vortex` (unmodified — same constructor contract `new Spell(ctx)` and `.trigger(...)`/`.update(dt)`/`.cancel()` as `SpellSystem` already uses), `lerpSnapshot` (Task 3), `paletteForPeer` output (Task 2).
+- Produces: `class RemotePlayer` and `class RemotePlayerManager` with:
+  - `new RemotePlayerManager(scene, terrain, sky, shadows, spray, sharedSpellPools, maxShadowCasters = 4)` where `sharedSpellPools = {water, crystals, lights}` (the local `SpellSystem`'s `water`/`crystals`/`lights` instances — pools are shared across every caster in the room, local and remote alike, matching the existing single-player VFX budget rather than growing it per player).
+  - `spawn(peerId, palette)`, `despawn(peerId)`.
+  - `applyMotion(peerId, snapshot)`, `applyBrush 是 not needed here` — brush replay is stateless and handled directly in Task 9's wiring, not through this manager.
+  - `applySpell(peerId, key, params)`.
+  - `update(dt)` — advances every remote player's pose (interpolated) and spell VFX; must run **before** `terrain.update()` in the frame loop, same ordering constraint as the local `spells.update()`.
+  - `sync(cameraPos)` — pushes render uniforms; run alongside the local `figure.sync(cameraPos)`.
+  - `dispose()`.
+
+- [ ] **Step 1: Implement `src/net/remotePlayers.js`**
+
+```js
+/**
+ * Remote player avatars.
+ *
+ * A remote player is rendered through the exact same `Character`/`Figure`
+ * and spell-module code the local player uses — nothing about rendering is
+ * duplicated. What differs is what drives it: instead of `input` and a real
+ * `CharacterController`, a "shadow controller" (a plain object shaped like
+ * `CharacterController`'s public fields) is written from interpolated
+ * network snapshots each frame, and handed into `Character`/`Figure` exactly
+ * as a real controller would be — those systems only ever read fields off it.
+ *
+ * Terrain marks (footprints, wakes, spell craters) are NOT reconstructed
+ * here: they arrive as already-computed `brush()` calls over the events
+ * channel and are replayed directly into the local `DeformationField` by the
+ * caller (see `main.js`) — a remote player's own `SnowContact` would recompute
+ * an *approximation* of where its interpolated feet are, which can disagree
+ * with what the source peer actually stamped.
+ */
+
+import { Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { Character } from "../character/character.js";
+import { Sweep } from "../spells/sweep.js";
+import { Ribbon } from "../spells/ribbon.js";
+import { Bloom } from "../spells/bloom.js";
+import { Crystallize } from "../spells/crystallize.js";
+import { Vortex } from "../spells/vortex.js";
+import { lerpSnapshot } from "./interp.js";
+
+/** Seconds of deliberate render delay, so there is always a snapshot on each side to interpolate between. */
+const INTERP_DELAY = 0.10;
+/** Seconds beyond the newest snapshot we'll extrapolate before just holding position. */
+const EXTRAPOLATE_MAX = 0.15;
+/** Seconds of silence before a remote player is despawned outright. */
+const TIMEOUT = 5.0;
+
+function makeShadowController() {
+    return {
+        position: new Vector3(0, 0, 0),
+        velocity: new Vector3(0, 0, 0),
+        prevVelocity: new Vector3(0, 0, 0),
+        acceleration: new Vector3(0, 0, 0),
+        facing: 0, speed: 0, speed01: 0,
+        surf: 0, surfActive: false,
+        cast: 0, castAimX: 0, castAimY: 0, castAimZ: 1,
+        lean: 0, carve: 0, streak01: 0,
+        gaitPhase: 0, stepping: true,
+        footfall: false, footIndex: 0, footPos: new Vector3(), footImpact: 0,
+        groundY: 0, groundNormal: new Vector3(0, 1, 0),
+    };
+}
+
+/**
+ * A `rig`-shaped object for the spell modules that read `ctx.rig`.
+ *
+ * `forward` is the caster's synced cast-aim direction (already computed by
+ * the source peer's real camera rig, and already carried by the motion
+ * payload as `castAimX/Y/Z`). `right`/`up` are not synced — the network
+ * payload only carries `forward` — so they're derived on the receiving end
+ * via Gram-Schmidt against world-up. This is an approximation: it won't
+ * reproduce the exact camera roll the source player had, but Ribbon's
+ * figure-eight (the only consumer of `right`/`up`) is a cosmetic flourish,
+ * not something that needs bit-exact reproduction across peers.
+ */
+function makeFakeRig(controller) {
+    const forward = new Vector3(0, 0, 1);
+    const right = new Vector3(1, 0, 0);
+    const up = new Vector3(0, 1, 0);
+    return {
+        forward, right, up,
+        camera: { position: new Vector3() },
+        addTrauma() {}, // camera shake is a local-only effect
+        _refresh() {
+            forward.set(controller.castAimX, controller.castAimY, controller.castAimZ);
+            const len = forward.length() || 1;
+            forward.scaleInPlace(1 / len);
+            const worldUp = Math.abs(forward.y) > 0.98 ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
+            Vector3.CrossToRef(worldUp, forward, right);
+            right.normalize();
+            Vector3.CrossToRef(forward, right, up);
+        },
+    };
+}
+
+class RemotePlayer {
+    constructor(scene, terrain, sky, shadows, spray, pools, palette, castsShadows) {
+        this.controller = makeShadowController();
+        this.character = new Character(scene, terrain, sky, shadows, this.controller, {
+            palette, castsShadows,
+        });
+        this.fakeRig = makeFakeRig(this.controller);
+
+        this.ctx = {
+            controller: this.controller,
+            figure: this.character.figure,
+            rig: this.fakeRig,
+            terrain,
+            deform: terrain.deform,
+            spray,
+            water: pools.water,
+            crystals: pools.crystals,
+            lights: pools.lights,
+            time: 0,
+            sprayScale: 1,
+            handPosition: (which, out, off) => this.character.figure.handPosition(which, out, off),
+        };
+        this.sweep = new Sweep(this.ctx);
+        this.ribbon = new Ribbon(this.ctx);
+        this.bloom = new Bloom(this.ctx);
+        this.crystallize = new Crystallize(this.ctx);
+        this.vortex = new Vortex(this.ctx);
+        this.spells = [this.sweep, this.ribbon, this.bloom, this.crystallize, this.vortex];
+
+        /** @type {{recvTime:number, snap:object}[]} */
+        this._buffer = [];
+        this._lastRecv = performance.now() / 1000;
+        this._needSettle = true;
+    }
+
+    applyMotion(snapshot) {
+        this._lastRecv = performance.now() / 1000;
+        this._buffer.push({ recvTime: this._lastRecv, snap: snapshot });
+        if (this._buffer.length > 4) this._buffer.shift();
+    }
+
+    applySpell(key, params) {
+        if (key === 1) this.sweep.trigger(params.ax, params.az);
+        else if (key === 2) {
+            if (params.event === "hold_start") this.ribbon.trigger();
+            else if (params.event === "release") this.ribbon.release();
+        } else if (key === 3) this.bloom.trigger(params.x, params.y, params.z);
+        else if (key === 4) this.crystallize.trigger(params.x, params.y, params.z);
+        else if (key === 5) this.vortex.trigger();
+    }
+
+    /** True once no motion has arrived for `TIMEOUT` seconds. */
+    isStale(nowSec) {
+        return nowSec - this._lastRecv > TIMEOUT;
+    }
+
+    _interpolate(nowSec) {
+        const buf = this._buffer;
+        if (buf.length === 0) return null;
+        if (buf.length === 1) return buf[0].snap;
+
+        const renderTime = nowSec - INTERP_DELAY;
+        for (let i = buf.length - 1; i > 0; i--) {
+            const a = buf[i - 1], b = buf[i];
+            if (renderTime >= a.recvTime && renderTime <= b.recvTime) {
+                const span = b.recvTime - a.recvTime || 1e-4;
+                const t = (renderTime - a.recvTime) / span;
+                return lerpSnapshot(a.snap, b.snap, t);
+            }
+        }
+
+        const newest = buf[buf.length - 1];
+        if (renderTime > newest.recvTime + EXTRAPOLATE_MAX) return newest.snap;
+        if (renderTime < buf[0].recvTime) return buf[0].snap;
+        return newest.snap;
+    }
+
+    /** @param {number} dt */
+    update(dt) {
+        const nowSec = performance.now() / 1000;
+        const snap = this._interpolate(nowSec);
+        if (snap) {
+            const c = this.controller;
+            c.position.set(snap.x, snap.y, snap.z);
+            c.velocity.set(snap.vx, 0, snap.vz);
+            c.acceleration.set(snap.ax, 0, snap.az);
+            c.facing = snap.facing;
+            c.surf = snap.surf;
+            c.lean = snap.lean;
+            c.carve = snap.carve;
+            c.gaitPhase = snap.gaitPhase;
+            c.stepping = snap.stepping;
+            c.speed = snap.speed;
+            c.cast = snap.cast;
+            c.castAimX = snap.cax;
+            c.castAimY = snap.cay;
+            c.castAimZ = snap.caz;
+        }
+
+        this.fakeRig._refresh();
+        this.ctx.time += dt;
+
+        this.character.figure.update(dt, this.controller);
+        if (this._needSettle) {
+            // Character constructor already built the panels; drop them onto
+            // the pose directly rather than letting them fall from bind space.
+            this.character._settleCloth();
+            this._needSettle = false;
+        }
+        this.character.solver.update(dt, this.character.figure, this.controller);
+        this.character._uploadTransforms();
+
+        for (let i = 0; i < this.spells.length; i++) this.spells[i].update(dt);
+    }
+
+    sync(cameraPos) {
+        this.character.sync(cameraPos);
+    }
+
+    dispose() {
+        for (let i = 0; i < this.spells.length; i++) this.spells[i].cancel();
+        this.character.dispose();
+    }
+}
+
+export class RemotePlayerManager {
+    constructor(scene, terrain, sky, shadows, spray, pools, maxShadowCasters) {
+        this.scene = scene;
+        this.terrain = terrain;
+        this.sky = sky;
+        this.shadows = shadows;
+        this.spray = spray;
+        this.pools = pools;
+        this.maxShadowCasters = maxShadowCasters || 4;
+        /** @type {Map<string, RemotePlayer>} */
+        this.players = new Map();
+    }
+
+    spawn(peerId, palette) {
+        if (this.players.has(peerId)) return;
+        const castsShadows = this.players.size < this.maxShadowCasters;
+        const rp = new RemotePlayer(
+            this.scene, this.terrain, this.sky, this.shadows, this.spray,
+            this.pools, palette, castsShadows
+        );
+        this.players.set(peerId, rp);
+    }
+
+    despawn(peerId) {
+        const rp = this.players.get(peerId);
+        if (!rp) return;
+        rp.dispose();
+        this.players.delete(peerId);
+    }
+
+    applyMotion(peerId, snapshot) {
+        const rp = this.players.get(peerId);
+        if (rp) rp.applyMotion(snapshot);
+    }
+
+    applySpell(peerId, key, params) {
+        const rp = this.players.get(peerId);
+        if (rp) rp.applySpell(key, params);
+    }
+
+    /** Must run before `terrain.update()` — spells enqueue brushes here. */
+    update(dt) {
+        const nowSec = performance.now() / 1000;
+        for (const [peerId, rp] of this.players) {
+            if (rp.isStale(nowSec)) {
+                this.despawn(peerId);
+                continue;
+            }
+            rp.update(dt);
+        }
+    }
+
+    /** Push render uniforms — call alongside the local figure.sync(). */
+    sync(cameraPos) {
+        for (const rp of this.players.values()) rp.sync(cameraPos);
+    }
+
+    dispose() {
+        for (const peerId of Array.from(this.players.keys())) this.despawn(peerId);
+    }
+}
+```
+
+- [ ] **Step 2: Manual two-tab verification**
+
+This task alone isn't independently wireable to the running scene yet (that's Task 9) — verify it structurally first:
+
+Run: `npm run dev`, open one tab, open the console:
+```js
+const mod = await import("/src/net/remotePlayers.js");
+console.log(typeof mod.RemotePlayerManager); // "function"
+```
+Expected: no import errors (confirms every dependency — `Character`, the five spell modules, `interp.js` — resolves correctly). Full end-to-end verification (an actual second avatar appearing) happens in Task 9.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/net/remotePlayers.js
+git commit -m "Add RemotePlayer/RemotePlayerManager: render remote avatars via existing Character/spell code"
+```
+
+---
+
+## Task 9: Wire networking into `main.js`
+
+**Files:**
+- Modify: `src/main.js`
+
+**Interfaces:**
+- Consumes: `PeerRoom` (Task 6), `NetSync` (Task 7), `RemotePlayerManager` (Task 8).
+
+- [ ] **Step 1: Import the new modules**
+
+Add to the import block near the top of `src/main.js`:
+
+```js
+import { PeerRoom } from "./net/peerRoom.js";
+import { NetSync } from "./net/sync.js";
+import { RemotePlayerManager } from "./net/remotePlayers.js";
+```
+
+- [ ] **Step 2: Construct networking, and route local terrain writes through the relay**
+
+`SpellSystem`'s constructor reads `terrain.deform` internally (`spellSystem.js:79`, `deform: terrain.deform`) rather than taking it as a param, so the relay wrapper has to exist *before* `SpellSystem` is constructed, and gets applied to `spells.ctx.deform` right after. `SnowContact` takes its deform field as a constructor argument, so that one's a direct substitution.
+
+Change:
+
+```js
+    // Feet and the surf groove write into the terrain state buffer through here.
+    const contact = new SnowContact(character, terrain.deform, figure.figure, spray);
+
+    // The breaking wave, its bow crest and the plume it sheds.
+    const wake = new SurfWake(scene, sky, shadows, character, spray, terrain);
+    onChange("showWake", (v) => wake.setEnabled(v));
+    wake.registerPrepass(depthPass);
+
+    // The five spells, the water body they bend and the ice they leave. Every
+    // one of them writes into the same terrain state buffer the feet and the
+    // wake do, and lights the snow through the same four-slot pool.
+    const spells = new SpellSystem(
+        scene, sky, shadows, terrain, character, figure.figure, rig, spray
+    );
+    // Every surface a spell can light.
+    spells.addConsumers(
+        terrain.material, figure.bodyMat, figure.clothMat,
+        wake.material, spray.material
+    );
+    spells.registerPrepass(depthPass);
+```
+
+to:
+
+```js
+    // ---------------------------------------------------------- multiplayer
+    const room = new PeerRoom();
+    const net = new NetSync(room);
+    // Local writers relay through here instead of straight to terrain.deform,
+    // so every local brush (feet, wake, spells) reaches other peers uniformly.
+    const relayedDeform = net.wrapDeform(terrain.deform);
+
+    // Feet and the surf groove write into the terrain state buffer through
+    // here — via `relayedDeform`, so every local stamp also reaches peers.
+    const contact = new SnowContact(character, relayedDeform, figure.figure, spray);
+
+    // The breaking wave, its bow crest and the plume it sheds.
+    const wake = new SurfWake(scene, sky, shadows, character, spray, terrain);
+    onChange("showWake", (v) => wake.setEnabled(v));
+    wake.registerPrepass(depthPass);
+
+    // The five spells, the water body they bend and the ice they leave. Every
+    // one of them writes into the same terrain state buffer the feet and the
+    // wake do, and lights the snow through the same four-slot pool.
+    const spells = new SpellSystem(
+        scene, sky, shadows, terrain, character, figure.figure, rig, spray
+    );
+    spells.ctx.deform = relayedDeform;
+    // Every surface a spell can light.
+    spells.addConsumers(
+        terrain.material, figure.bodyMat, figure.clothMat,
+        wake.material, spray.material
+    );
+    spells.registerPrepass(depthPass);
+
+    const remotePlayers = new RemotePlayerManager(
+        scene, terrain, sky, shadows, spray,
+        { water: spells.water, crystals: spells.crystals, lights: spells.lights },
+        4
+    );
+    spells.onCast = (key, params) => net.relaySpell(key, params);
+    net.onPeerJoined = (peerId, palette) => remotePlayers.spawn(peerId, palette);
+    net.onPeerLeft = (peerId) => remotePlayers.despawn(peerId);
+    net.onMotion = (peerId, snapshot) => remotePlayers.applyMotion(peerId, snapshot);
+    net.onBrush = (peerId, args) => terrain.deform.brush(...args);
+    net.onSpell = (peerId, key, params) => remotePlayers.applySpell(peerId, key, params);
+```
+
+- [ ] **Step 3: Start the room connection during boot**
+
+After the existing warm-up block, right before the `// ------------------------------------------------------------- run loop` comment, add:
+
+```js
+    // ------------------------------------------------------------ networking
+    // Best-effort: no RTCPeerConnection, an unreachable broker, or every room
+    // slot full all fall back to solo play silently (see Task 10 for the UI note).
+    try {
+        await room.connect();
+    } catch {
+        // Solo.
+    }
+```
+
+- [ ] **Step 4: Drive remote players and outbound sync from the frame loop**
+
+Change:
+
+```js
+        spells.update(dt, rig.camera.position);
+        const tSpells = performance.now();
+        terrain.update(rig.camera.position, character.position, dt);
+```
+
+to:
+
+```js
+        spells.update(dt, rig.camera.position);
+        net.maybeSendMotion(dt, character);
+        remotePlayers.update(dt);
+        const tSpells = performance.now();
+        terrain.update(rig.camera.position, character.position, dt);
+```
+
+and change:
+
+```js
+        // After the shadow refit, so the figure's uniforms carry this frame's
+        // cascade matrices rather than last frame's.
+        figure.sync(rig.camera.position);
+```
+
+to:
+
+```js
+        // After the shadow refit, so the figure's uniforms carry this frame's
+        // cascade matrices rather than last frame's.
+        figure.sync(rig.camera.position);
+        remotePlayers.sync(rig.camera.position);
+```
+
+- [ ] **Step 5: Expose for debugging and dispose on nothing (page unload handles cleanup)**
+
+In the `globalThis.SNOWFLOW = {...}` object at the end of `boot()`, add `room, net, remotePlayers,` to the list.
+
+- [ ] **Step 6: Manual end-to-end verification**
+
+Run: `npm run dev`. Open `http://localhost:5173/` in two tabs, click into each to capture pointer lock.
+
+Expected:
+- Within a couple of seconds, each tab's console (`SNOWFLOW.room.isAnchor`, `SNOWFLOW.room.memberIds`) shows the two tabs connected (one anchor, one joined; each other's id in `memberIds`).
+- Walking around in tab 1 shows a second character appear and move in tab 2 within ~150ms, and vice versa — with a visibly different robe tint between the two.
+- Footprints/surf grooves left by tab 1's character are visible in tab 2's terrain, and vice versa.
+- Casting any of the 5 spells in tab 1 plays the same visual effect at the same world position in tab 2.
+- Closing tab 1 makes its avatar disappear from tab 2 within ~5 seconds (or immediately, if `onPeerLeft` fires promptly).
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add src/main.js
+git commit -m "Wire multiplayer networking into the frame loop"
+```
+
+---
+
+## Task 10: Solo-fallback UI note and room-state visibility
+
+**Files:**
+- Modify: `index.html` (add `#net-note` element + CSS, mirroring the existing `#hint` pattern)
+- Modify: `src/main.js`
+
+**Interfaces:** none beyond DOM — this task is purely user-facing feedback for the failure modes described in the spec's Error handling section.
+
+- [ ] **Step 1: Add the DOM element and CSS**
+
+In `index.html`, after the `#hint` div:
+
+```html
+    <div id="hint">click to look &nbsp;·&nbsp; wasd to move &nbsp;·&nbsp; f1 for settings</div>
+    <div id="net-note"></div>
+```
+
+In the `<style>` block, after the `#hint` rules:
+
+```css
+    /* ---------------------------------------------------------- net note */
+
+    #net-note {
+        position: fixed;
+        left: 50%;
+        bottom: 64px;
+        z-index: 50;
+        transform: translateX(-50%);
+        font-size: 10px;
+        letter-spacing: 0.24em;
+        text-transform: uppercase;
+        color: rgba(219, 230, 242, 0.42);
+        text-shadow: 0 1px 12px rgba(0, 0, 0, 0.8);
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 700ms ease;
+    }
+
+    #net-note.show { opacity: 1; }
+```
+
+- [ ] **Step 2: Show the note on solo fallback**
+
+In `src/main.js`, change the networking bootstrap from Task 9 Step 3:
+
+```js
+    // ------------------------------------------------------------ networking
+    // Best-effort: no RTCPeerConnection, an unreachable broker, or every room
+    // slot full all fall back to solo play silently (see Task 10 for the UI note).
+    try {
+        await room.connect();
+    } catch {
+        // Solo.
+    }
+```
+
+to:
+
+```js
+    // ------------------------------------------------------------ networking
+    // Best-effort: no RTCPeerConnection, an unreachable broker, or every room
+    // slot full all fall back to solo play, with a small transient note.
+    const netNote = document.getElementById("net-note");
+    const showNetNote = (text) => {
+        if (!netNote) return;
+        netNote.textContent = text;
+        netNote.classList.add("show");
+        setTimeout(() => netNote.classList.remove("show"), 4000);
+    };
+    if (!window.RTCPeerConnection) {
+        showNetNote("multiplayer unavailable in this browser · playing solo");
+    } else {
+        try {
+            await room.connect();
+        } catch {
+            showNetNote("multiplayer unreachable · playing solo");
+        }
+    }
+```
+
+- [ ] **Step 3: Manual verification**
+
+Run: `npm run dev`, open the page normally — with the network reachable, the note should not appear.
+
+Simulate a failure: in devtools, go to the Network tab and block requests to `*.peerjs.com` (or use "Offline" mode briefly during page load), then reload. Expected: the note "multiplayer unreachable · playing solo" fades in near the bottom of the screen for 4 seconds, and the demo otherwise runs normally in solo mode (character still moves, spells still cast, terrain still deforms locally).
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add index.html src/main.js
+git commit -m "Add solo-fallback UI note for unreachable multiplayer"
+```
+
+---
+
+## Task 11: `?peers=2` dev flag for fast local iteration
+
+**Files:**
+- Modify: `src/main.js`
+
+**Interfaces:** none — purely a dev convenience, gated behind a URL param that defaults to off.
+
+- [ ] **Step 1: Add the auto-window-opening flag**
+
+In `src/main.js`, at the very top of `boot()` (before the `navigator.gpu` check), add:
+
+```js
+async function boot() {
+    // Dev convenience: `?peers=N` auto-opens N-1 more windows to this same
+    // page for fast multiplayer iteration without juggling windows by hand.
+    // `autoopened=1` on the opened windows prevents them from opening more.
+    const params = new URLSearchParams(location.search);
+    const peerCount = parseInt(params.get("peers") || "1", 10);
+    if (peerCount > 1 && !params.has("autoopened")) {
+        for (let i = 1; i < peerCount; i++) {
+            window.open(location.pathname + "?autoopened=1", "_blank");
+        }
+    }
+
+    const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById("view"));
+```
+
+- [ ] **Step 2: Manual verification**
+
+Run: `npm run dev`. Visit `http://localhost:5173/?peers=3`.
+Expected: two additional browser windows/tabs open automatically to `http://localhost:5173/?autoopened=1` (the browser may prompt to allow pop-ups on first use — accept it). All three windows should end up in the same room (verify via `SNOWFLOW.room.memberIds.length === 2` in each window's console once loaded) and each should see the other two avatars.
+
+Visit `http://localhost:5173/?autoopened=1` directly.
+Expected: no extra windows open (confirms the recursion guard works).
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/main.js
+git commit -m "Add ?peers=N dev flag to auto-open multiple local windows"
+```
+
+---
+
+## Self-Review Notes
+
+- **Spec coverage:** room bootstrap/failover (Task 6), 8-player cap + 5-slot search (Task 6), motion/brush/spell channels (Tasks 1, 7, 9), remote rendering via existing `Character`/`Figure`/spell modules (Tasks 4, 8), palette distinction (Task 2), 4-shadow-caster cap (Tasks 4, 8), blank-terrain late joiners (implicit — no snapshot-transfer code was written, matching the spec), input clamping (Task 1, applied in Task 7's dispatch), solo fallback (Tasks 9, 10), manual test plan incl. two-tab and dev multi-window (Tasks 6, 7, 9, 11) — all covered.
+- **Placeholder scan:** the `contact_deform_override: { ... }` block in Task 9 Step 2 is intentionally a *removal marker*, not left-behind code — the step explicitly instructs deleting it; flagging this here in case a fresh implementer skims past the instruction to delete it.
+- **Type consistency:** the motion-snapshot field names (`x,y,z,vx,vz,ax,az,facing,surf,lean,carve,gaitPhase,stepping,speed,cast,cax,cay,caz`) are identical across `protocol.js` (Task 1), `interp.js` (Task 3), `sync.js`'s `maybeSendMotion` (Task 7), and `remotePlayers.js`'s `applyMotion`/`_interpolate` (Task 8) — verified consistent.
+- **Scope:** this is one cohesive subsystem (per the approved spec) rather than independent subsystems, so it stays a single plan; task boundaries were drawn at "reviewer could approve/reject independently" points (each new module, each existing-file touch, the final wiring, and the two small UX additions).
