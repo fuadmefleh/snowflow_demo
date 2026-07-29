@@ -164,8 +164,15 @@ export class PeerRoom {
                 return;
             }
 
-            // "events" connection — may be a brand-new joiner (anchor role only).
-            conn.on("data", (msg) => {
+            // "events" connection. A brand-new joiner's very first message is
+            // always `hello` (anchor role only) — inspect exactly one message
+            // to decide, then hand off to `_attachEvents` for everything
+            // after. `_attachEvents` registers its own `data`/`close`
+            // listeners, so this first-message check must use `once` and must
+            // NOT also register an ongoing listener itself — doing both was
+            // the earlier bug here: it left two `data` listeners on the same
+            // connection, so every later message fired `onEvent` twice.
+            conn.once("data", (msg) => {
                 if (this.isAnchor && msg && msg.type === "hello") {
                     if (this._conns.size >= this.maxPeers) {
                         conn.send({ type: "full" });
@@ -179,13 +186,15 @@ export class PeerRoom {
                     if (this.onPeerJoined) this.onPeerJoined(conn.peer);
                     return;
                 }
+                // Not a hello — this is a fellow mesh member connecting
+                // directly (see `_connectToPeer`), and `msg` is its first
+                // real event. Wire ongoing handling, then deliver this one.
+                if (!this._conns.has(conn.peer)) {
+                    this._conns.set(conn.peer, { events: conn, state: null });
+                }
+                this._attachEvents(conn.peer, conn);
                 if (this.onEvent) this.onEvent(conn.peer, msg.type, msg.payload);
             });
-            conn.on("close", () => this._handlePeerLeft(conn.peer));
-
-            if (!this._conns.has(conn.peer)) {
-                this._conns.set(conn.peer, { events: conn, state: null });
-            }
         });
     }
 
