@@ -100,12 +100,14 @@ export class Character {
      * @param {import("../render/shadows.js").ShadowSystem} shadows
      * @param {import("./controller.js").CharacterController} controller
      */
-    constructor(scene, terrain, sky, shadows, controller) {
+    constructor(scene, terrain, sky, shadows, controller, options) {
         this.scene = scene;
         this.terrain = terrain;
         this.sky = sky;
         this.shadows = shadows;
         this.controller = controller;
+        const opts = options || {};
+        this._castsShadows = opts.castsShadows !== false;
 
         this.figure = new Figure(terrain);
         this.panels = makePanels();
@@ -137,12 +139,17 @@ export class Character {
         this.charTex.wrapV = Constants.TEXTURE_CLAMP_ADDRESSMODE;
 
         // ---- palette ------------------------------------------------------
-        this._matAlbedo = new Float32Array(32);
-        this._matParams = new Float32Array(32);
-        for (let i = 0; i < 8; i++) {
-            for (let k = 0; k < 4; k++) {
-                this._matAlbedo[i * 4 + k] = PALETTE[i][k];
-                this._matParams[i * 4 + k] = PARAMS[i][k];
+        if (opts.palette) {
+            this._matAlbedo = opts.palette.albedo;
+            this._matParams = opts.palette.params;
+        } else {
+            this._matAlbedo = new Float32Array(32);
+            this._matParams = new Float32Array(32);
+            for (let i = 0; i < 8; i++) {
+                for (let k = 0; k < 4; k++) {
+                    this._matAlbedo[i * 4 + k] = PALETTE[i][k];
+                    this._matParams[i * 4 + k] = PARAMS[i][k];
+                }
             }
         }
 
@@ -165,12 +172,14 @@ export class Character {
 
         /** @type {ShaderMaterial[]} */
         this._depthMats = [];
-        shadows.registerCaster(
-            this.bodyMesh, (c) => this._makeDepthMaterial("charDepth", c, false), CHAR_CASCADES
-        );
-        shadows.registerCaster(
-            this.clothMesh, (c) => this._makeDepthMaterial("clothDepth", c, true), CHAR_CASCADES
-        );
+        if (this._castsShadows) {
+            shadows.registerCaster(
+                this.bodyMesh, (c) => this._makeDepthMaterial("charDepth", c, false), CHAR_CASCADES
+            );
+            shadows.registerCaster(
+                this.clothMesh, (c) => this._makeDepthMaterial("clothDepth", c, true), CHAR_CASCADES
+            );
+        }
         // Fur is not registered as a caster. Its shadow lands inside the hood's
         // own, an alpha-tested 22-shell depth pass is not cheap, and what it
         // would contribute is a slightly fuzzier edge on a shadow already an
