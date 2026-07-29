@@ -1,0 +1,1143 @@
+# Lobby System & Private Rooms Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Gate multiplayer entry behind a lobby screen (Play Public / Create Private Room / Join Room by code), replacing today's always-auto-join-public-on-load behavior, with a way to leave a room and return to the lobby without reloading the page.
+
+**Architecture:** `PeerRoom` gains a code-based private-room path alongside its existing public slot-search path, sharing every underlying connection mechanic. A new `Lobby` UI module owns the pre-game screen and constructs an already-connected (or connecting, for public) `PeerRoom` before ever touching WebGPU. `src/main.js`'s current one-shot `boot()` becomes a re-enterable `enterGame(room)`, with every engine/scene-scoped side effect (settings subscriptions, the resize listener, `initInput`'s DOM listeners) either tracked for cleanup or made idempotent, so leaving and re-entering doesn't leak duplicate listeners or double-fire callbacks against disposed objects.
+
+**Tech Stack:** No new dependencies — extends the existing `peerjs`-based `PeerRoom` and the project's plain-DOM UI conventions (`index.html` + vanilla JS, matching `src/ui/overlay.js`'s and the boot screen's existing style).
+
+## Global Constraints
+
+- Public play behavior is unchanged (auto-assigned to the first public room with space, 8-player cap, overflow to next slot) — it now starts from a lobby click instead of automatically on page load.
+- Private room codes are short (5 characters), uppercase, human-typeable, excluding visually ambiguous characters (`0`/`O`, `1`/`I`/`L`).
+- Private room errors (not found, full, create failed, unreachable) are surfaced **on the lobby screen**, before entering the game — not the existing small in-game `#net-note`, which is for post-entry failures only.
+- No new dependencies, no public-room browser, no URL-based room links, no room passwords beyond the code itself.
+- `src/ui/overlay.js` is **not** touched by this plan — it has unrelated, uncommitted, in-progress changes from a parallel session; the "leave to lobby" affordance is a small standalone always-visible element instead, avoiding any conflict with that work.
+- `src/main.js` currently has unrelated uncommitted changes are NOT present in this file specifically (confirm via `git status` before starting — if that assumption is wrong, stop and report rather than guessing how to reconcile).
+
+---
+
+## Task 1: `PeerRoom` — private room creation and joining
+
+**Files:**
+- Modify: `src/net/peerRoom.js`
+
+**Interfaces:**
+- Produces: `createPrivateRoom(): Promise<string>` (resolves with the claimed code; rejects `Error("unreachable")` or `Error("create-failed")`), `joinPrivateRoom(code: string): Promise<void>` (rejects `Error("not-found")`, `Error("full")`, or `Error("unreachable")`).
+- Internal refactor: `_tryAnchor(roomId)` (existing, used by public `connect()`) is split into `_claimAnchor(roomId)` (new — claims an id as anchor, returns `"anchored"|"taken"|"unreachable"`, **never** auto-joins on `"taken"`) + `_tryAnchor(roomId)` (now a thin wrapper: `_claimAnchor` then auto-join on `"taken"`, preserving its existing public-room behavior exactly). `_joinAsClient(anchorId)`'s two early failure points (can't create our own `Peer`; our own `Peer` never opens) now return `"no-broker"` instead of `"unreachable"` — its later failure points (the target anchor doesn't respond/isn't valid) keep returning `"unreachable"`, which `joinPrivateRoom` maps to `Error("not-found")` (a non-responding anchor id, for a private room, almost always means a wrong or expired code) while `"no-broker"` maps to `Error("unreachable")` (a genuine connectivity problem, different message). `connect()` (public path) is unaffected — it doesn't distinguish `"no-broker"` from `"unreachable"`, both just mean "try the next slot," so this rename is backward-compatible.
+
+- [ ] **Step 1: Write the failing test for the code generator**
+
+`randomCode()` is the one pure, easily-unit-testable piece here (everything else is WebRTC-dependent, same as the rest of this file — no test exists for it today, matching the project's convention). Create `src/net/peerRoom.test.js`:
+
+```js
+import { describe, it, expect } from "vitest";
+import { randomCode } from "./peerRoom.js";
+
+describe("randomCode", () => {
+    it("is 5 characters long", () => {
+        expect(randomCode()).toHaveLength(5);
+    });
+
+    it("only uses unambiguous uppercase alphanumerics", () => {
+        for (let i = 0; i < 200; i++) {
+            expect(randomCode()).toMatch(/^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{5}$/);
+        }
+    });
+
+    it("is not the same every time", () => {
+        const codes = new Set();
+        for (let i = 0; i < 50; i++) codes.add(randomCode());
+        expect(codes.size).toBeGreaterThan(1);
+    });
+});
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `npx vitest run src/net/peerRoom.test.js`
+Expected: FAIL — `randomCode` is not exported from `./peerRoom.js` (doesn't exist yet)
+
+- [ ] **Step 3: Implement the changes in `src/net/peerRoom.js`**
+
+Add near the top of the file, after the `CONNECT_TIMEOUT_MS` constant:
+
+```js
+/** Characters allowed in a private room code — excludes 0/O and 1/I/L, which read ambiguously out loud or in a small font. */
+const CODE_CHARS = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+const CODE_LENGTH = 5;
+const PRIVATE_PREFIX = "snowflow-priv-";
+/** Collisions are vanishingly unlikely (36-ish possibilities^5) — this bounds the retry loop, not a realistic ceiling. */
+const MAX_CODE_ATTEMPTS = 5;
+
+/** @returns {string} a short, human-typeable private room code. */
+export function randomCode() {
+    let s = "";
+    for (let i = 0; i < CODE_LENGTH; i++) {
+        s += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
+    }
+    return s;
+}
+```
+
+Replace the existing `_tryAnchor` method:
+
+```js
+    /**
+     * Try to become the anchor of `roomId`. If the id is taken, join as a
+     * client instead — the public-room slot search wants exactly this
+     * "whoever's there is fine" behavior. Returns "anchored", "joined", or
+     * "full"/"unreachable"/"no-broker".
+     */
+    async _tryAnchor(roomId) {
+        let peer;
+        try {
+            peer = new Peer(roomId);
+        } catch {
+            return "unreachable";
+        }
+
+        const claimed = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(false), CONNECT_TIMEOUT_MS);
+            peer.once("open", () => {
+                clearTimeout(timer);
+                resolve(true);
+            });
+            peer.once("error", (err) => {
+                clearTimeout(timer);
+                resolve(err && err.type === "unavailable-id" ? "taken" : false);
+            });
+        });
+
+        if (claimed === true) {
+            this.peer = peer;
+            this._wireIncoming();
+            return "anchored";
+        }
+
+        peer.destroy();
+        if (claimed !== "taken") return "unreachable";
+
+        return this._joinAsClient(roomId);
+    }
+```
+
+with:
+
+```js
+    /**
+     * Attempt to claim `roomId` as this peer's own anchor id. Returns
+     * "anchored" | "taken" | "unreachable" — never auto-joins on "taken",
+     * unlike `_tryAnchor` below, so a caller that must NOT accidentally join
+     * a stranger's room on an id collision (private room creation) can
+     * retry with a different id instead of ending up in the wrong room.
+     */
+    async _claimAnchor(roomId) {
+        let peer;
+        try {
+            peer = new Peer(roomId);
+        } catch {
+            return "unreachable";
+        }
+
+        const claimed = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(false), CONNECT_TIMEOUT_MS);
+            peer.once("open", () => {
+                clearTimeout(timer);
+                resolve(true);
+            });
+            peer.once("error", (err) => {
+                clearTimeout(timer);
+                resolve(err && err.type === "unavailable-id" ? "taken" : false);
+            });
+        });
+
+        if (claimed === true) {
+            this.peer = peer;
+            this._wireIncoming();
+            return "anchored";
+        }
+
+        peer.destroy();
+        return claimed === "taken" ? "taken" : "unreachable";
+    }
+
+    /**
+     * Try to become the anchor of `roomId`. If the id is taken, join as a
+     * client instead — the public-room slot search wants exactly this
+     * "whoever's there is fine" behavior. Returns "anchored", "joined", or
+     * "full"/"unreachable"/"no-broker".
+     */
+    async _tryAnchor(roomId) {
+        const claim = await this._claimAnchor(roomId);
+        if (claim !== "taken") return claim;
+        return this._joinAsClient(roomId);
+    }
+
+    /**
+     * Create a new private room under a fresh, short, human-typeable code.
+     * Unlike the public slot search, a code collision must never silently
+     * join whatever stranger's room already holds that code — so this
+     * claims anchor identity directly (`_claimAnchor`, not `_tryAnchor`)
+     * and just picks a different code on "taken" instead of joining.
+     * @returns {Promise<string>} the claimed code
+     */
+    async createPrivateRoom() {
+        for (let attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt++) {
+            const code = randomCode();
+            const claim = await this._claimAnchor(PRIVATE_PREFIX + code);
+            if (claim === "anchored") {
+                this.roomId = PRIVATE_PREFIX + code;
+                this.isAnchor = true;
+                return code;
+            }
+            if (claim === "unreachable") throw new Error("unreachable");
+            // "taken" — vanishingly unlikely, but try a fresh code rather
+            // than give up on the first collision.
+        }
+        throw new Error("create-failed");
+    }
+
+    /**
+     * Join an existing private room by its code. Never attempts to claim
+     * the id as anchor — the room's role split (one creator, N joiners) is
+     * already decided by the time a code exists to type in.
+     * @param {string} code
+     * @returns {Promise<void>}
+     */
+    async joinPrivateRoom(code) {
+        const roomId = PRIVATE_PREFIX + String(code).trim().toUpperCase();
+        const outcome = await this._joinAsClient(roomId);
+        if (outcome === "joined") {
+            this.roomId = roomId;
+            this.isAnchor = false;
+            return;
+        }
+        if (outcome === "full") throw new Error("full");
+        if (outcome === "no-broker") throw new Error("unreachable");
+        throw new Error("not-found"); // "unreachable" from _joinAsClient's later, anchor-specific checks
+    }
+```
+
+Then, in the existing `_joinAsClient` method, change its two early-failure return values from `"unreachable"` to `"no-broker"` — everything else in the method is unchanged:
+
+```js
+    async _joinAsClient(anchorId) {
+        let peer;
+        try {
+            peer = new Peer();
+        } catch {
+            return "no-broker";
+        }
+
+        const opened = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(false), CONNECT_TIMEOUT_MS);
+            peer.once("open", () => { clearTimeout(timer); resolve(true); });
+            peer.once("error", () => { clearTimeout(timer); resolve(false); });
+        });
+        if (!opened) { peer.destroy(); return "no-broker"; }
+```
+
+(The rest of `_joinAsClient` — from `this.peer = peer;` through the final `return "joined";` — is unchanged. Its later `return "unreachable"` lines, for a non-responding or malformed anchor, stay exactly as they are.)
+
+- [ ] **Step 4: Run test to verify it passes**
+
+Run: `npx vitest run src/net/peerRoom.test.js`
+Expected: PASS (all 3 tests)
+
+- [ ] **Step 5: Manual verification of the private-room flow**
+
+Run: `npm run dev`. Open `http://localhost:5173/` in three separate browser tabs, devtools console open in each.
+
+In tab 1:
+```js
+const { PeerRoom } = await import("/src/net/peerRoom.js");
+const room1 = new PeerRoom();
+const code = await room1.createPrivateRoom();
+console.log("created:", code, "isAnchor:", room1.isAnchor, "roomId:", room1.roomId);
+```
+Expected: a 5-character code logged, `isAnchor: true`.
+
+In tab 2, using that code:
+```js
+const { PeerRoom } = await import("/src/net/peerRoom.js");
+const room2 = new PeerRoom();
+room2.onPeerJoined = (id) => console.log("tab2: joined by", id);
+await room2.joinPrivateRoom("<the code from tab 1, any case>");
+console.log("tab2 joined, isAnchor:", room2.isAnchor, "members:", room2.memberIds);
+```
+Expected: resolves without throwing; `isAnchor: false`; `members` includes tab 1's peer id. Tab 1's console (if `room1.onPeerJoined` was set beforehand) logs the join.
+
+In tab 3, try a wrong code:
+```js
+const { PeerRoom } = await import("/src/net/peerRoom.js");
+const room3 = new PeerRoom();
+try {
+    await room3.joinPrivateRoom("ZZZZZ");
+} catch (err) {
+    console.log("expected error:", err.message);
+}
+```
+Expected: `expected error: not-found`.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/net/peerRoom.js src/net/peerRoom.test.js
+git commit -m "Add private room creation and joining to PeerRoom"
+```
+
+---
+
+## Task 2: `initInput` — safe to call more than once
+
+**Files:**
+- Modify: `src/core/input.js`
+
+**Interfaces:**
+- `initInput(canvas, hooks)` keeps its exact existing signature and behavior on first call. On any subsequent call (same canvas, reused across a leave/rejoin cycle), it now only updates the `onToggleOverlay` hook — it does not re-attach any DOM listener a second time.
+
+**Why this task exists:** once `src/main.js`'s boot sequence becomes re-enterable (Task 5), `initInput` will be called again every time a player leaves a room and enters a new one. Every listener it currently attaches (`click`, `pointerlockchange`, `mousemove`, `contextmenu`, `mousedown`, `mouseup`, `wheel`, `keydown`, `keyup`, `blur`) has no removal path and none of them reference anything that gets disposed between entries (the `input`/`keys` module state is a permanent singleton, and the canvas element itself is the same static `<canvas id="view">` every time) — so the *listeners* only ever need to be attached once, but the `onToggleOverlay` hook must still be refreshed to point at whatever `Overlay` instance the current session created, since the old one gets disposed.
+
+- [ ] **Step 1: Implement the idempotency guard**
+
+In `src/core/input.js`, change:
+
+```js
+/** @type {(() => void)|null} */
+let onToggleOverlay = null;
+
+/**
+ * @param {HTMLCanvasElement} canvas
+ * @param {{ onToggleOverlay?: () => void }} [hooks]
+ */
+export function initInput(canvas, hooks) {
+    onToggleOverlay = hooks?.onToggleOverlay ?? null;
+
+    canvas.addEventListener("click", () => {
+```
+
+to:
+
+```js
+/** @type {(() => void)|null} */
+let onToggleOverlay = null;
+let _initialized = false;
+
+/**
+ * Safe to call more than once (e.g. after leaving a room and entering a new
+ * one) — only the first call attaches DOM listeners; every call refreshes
+ * `onToggleOverlay` to point at the current session's overlay.
+ * @param {HTMLCanvasElement} canvas
+ * @param {{ onToggleOverlay?: () => void }} [hooks]
+ */
+export function initInput(canvas, hooks) {
+    onToggleOverlay = hooks?.onToggleOverlay ?? null;
+    if (_initialized) return;
+    _initialized = true;
+
+    canvas.addEventListener("click", () => {
+```
+
+Every listener registration below that line (through the end of the function body) stays exactly as it is — only the two lines above it and the closing guard change.
+
+- [ ] **Step 2: Manual verification**
+
+Run: `npm run dev`, open the browser console.
+
+```js
+const { initInput } = await import("/src/core/input.js");
+const canvas = document.getElementById("view");
+let calls = 0;
+initInput(canvas, { onToggleOverlay: () => { calls++; console.log("hook A fired, count:", calls); } });
+initInput(canvas, { onToggleOverlay: () => { calls++; console.log("hook B fired, count:", calls); } });
+```
+
+Then press F1 once. Expected: exactly one log line, `"hook B fired, count: 1"` — confirming the second `initInput` call updated the hook rather than adding a second `keydown` listener (which would have logged both "hook A fired" and "hook B fired" for one keypress, since the first-registered listener's closure over the *old* `onToggleOverlay` variable would otherwise still fire independently — the guard prevents that second registration from ever happening).
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/core/input.js
+git commit -m "Make initInput safe to call more than once"
+```
+
+---
+
+## Task 3: `index.html` — lobby screen and leave-to-lobby button markup/CSS
+
+**Files:**
+- Modify: `index.html`
+
+**Interfaces:** Produces DOM elements Task 4 (`src/ui/lobby.js`) and Task 5 (`src/main.js`) attach behavior to: `#lobby`, `#lobby-actions`, `#lobby-public`, `#lobby-create`, `#lobby-join`, `#lobby-code-input`, `#lobby-status`, `#lobby-code-display`, `#lobby-code-text`, `#lobby-start`, `#leave-room`.
+
+- [ ] **Step 1: Add the CSS**
+
+In `index.html`'s `<style>` block, after the `#net-note` rules (the last rule currently in the file), add:
+
+```css
+    /* ---------------------------------------------------------------- lobby */
+
+    #lobby {
+        position: fixed;
+        inset: 0;
+        z-index: 90;
+        display: none;
+        place-items: center;
+        background:
+            radial-gradient(120% 90% at 50% 42%, #16202e 0%, #0a1019 55%, #05080d 100%);
+    }
+
+    #lobby.show { display: grid; }
+
+    .lobby-inner {
+        position: relative;
+        width: min(420px, 84vw);
+        text-align: center;
+    }
+
+    .lobby-actions {
+        display: flex;
+        flex-direction: column;
+        gap: 0.7em;
+        margin-top: 3.2em;
+    }
+
+    .lobby-actions.lobby-hidden { display: none; }
+
+    .lobby-btn {
+        appearance: none;
+        border: 1px solid rgba(219, 230, 242, 0.22);
+        background: rgba(219, 230, 242, 0.04);
+        color: var(--frost);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 400;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+        padding: 0.9em 1em;
+        cursor: pointer;
+        transition: border-color 220ms ease, background 220ms ease;
+    }
+
+    .lobby-btn:hover:not(:disabled) {
+        border-color: var(--accent);
+        background: rgba(143, 196, 232, 0.08);
+    }
+
+    .lobby-btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+    }
+
+    .lobby-join-row {
+        display: flex;
+        gap: 0.5em;
+    }
+
+    .lobby-join-row .lobby-btn {
+        flex: 0 0 auto;
+    }
+
+    .lobby-input {
+        flex: 1 1 auto;
+        min-width: 0;
+        appearance: none;
+        border: 1px solid rgba(219, 230, 242, 0.22);
+        background: rgba(219, 230, 242, 0.04);
+        color: var(--frost);
+        font-family: inherit;
+        font-size: 11px;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+        text-align: center;
+        padding: 0.9em 0.6em;
+    }
+
+    .lobby-input:disabled { opacity: 0.4; }
+    .lobby-input:focus { outline: none; border-color: var(--accent); }
+    .lobby-input::placeholder { color: var(--frost-dim); text-transform: none; letter-spacing: 0.05em; }
+
+    .lobby-status {
+        margin-top: 1.4em;
+        min-height: 1.4em;
+        font-size: 10px;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--frost-dim);
+    }
+
+    .lobby-status.error { color: #e8a08f; }
+
+    .lobby-code-display {
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        gap: 1em;
+        margin-top: 3.2em;
+    }
+
+    .lobby-code-display.show { display: flex; }
+
+    .lobby-code-text {
+        font-size: clamp(28px, 5vw, 40px);
+        font-weight: 200;
+        letter-spacing: 0.3em;
+        text-indent: 0.3em;
+        color: var(--accent);
+    }
+
+    .lobby-code-hint {
+        font-size: 10px;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--frost-dim);
+    }
+
+    /* --------------------------------------------------------- leave room */
+
+    #leave-room {
+        position: fixed;
+        left: 24px;
+        top: 22px;
+        z-index: 50;
+        display: none;
+        font-size: 10px;
+        letter-spacing: 0.2em;
+        text-transform: uppercase;
+        color: rgba(219, 230, 242, 0.42);
+        text-shadow: 0 1px 12px rgba(0, 0, 0, 0.8);
+        cursor: pointer;
+        transition: color 200ms ease;
+    }
+
+    #leave-room.show { display: block; }
+    #leave-room:hover { color: var(--frost); }
+```
+
+- [ ] **Step 2: Add the markup**
+
+Change:
+
+```html
+    <div id="hint">click to look &nbsp;·&nbsp; wasd to move &nbsp;·&nbsp; f1 for settings</div>
+    <div id="net-note"></div>
+```
+
+to:
+
+```html
+    <div id="hint">click to look &nbsp;·&nbsp; wasd to move &nbsp;·&nbsp; f1 for settings</div>
+    <div id="net-note"></div>
+    <div id="leave-room">‹ leave to lobby</div>
+
+    <div id="lobby">
+        <div class="lobby-inner">
+            <div class="wordmark">SNOWFLOW</div>
+
+            <div class="lobby-actions" id="lobby-actions">
+                <button class="lobby-btn" id="lobby-public" type="button">Play Public</button>
+                <button class="lobby-btn" id="lobby-create" type="button">Create Private Room</button>
+                <div class="lobby-join-row">
+                    <input
+                        class="lobby-input" id="lobby-code-input" type="text"
+                        placeholder="room code" maxlength="6" autocomplete="off" spellcheck="false"
+                    />
+                    <button class="lobby-btn" id="lobby-join" type="button">Join</button>
+                </div>
+            </div>
+
+            <div class="lobby-code-display" id="lobby-code-display">
+                <div class="lobby-code-text" id="lobby-code-text"></div>
+                <div class="lobby-code-hint">share this code, then</div>
+                <button class="lobby-btn" id="lobby-start" type="button">Start ▶</button>
+            </div>
+
+            <div class="lobby-status" id="lobby-status"></div>
+        </div>
+    </div>
+```
+
+(`.wordmark` reuses the existing rule already defined for `#boot` — it's not scoped to `#boot` specifically, so the lobby's title gets the identical typography and entrance animation for free.)
+
+- [ ] **Step 3: Verify**
+
+Run: `npm run build` — confirms the HTML is well-formed enough for Vite's asset pipeline (it doesn't parse/validate HTML semantics, but catches gross malformation). Read the diff back once and confirm every `id` referenced in Step 2's markup matches exactly one CSS selector from Step 1 (no typos) — this file has no JS behavior yet, so a visual check isn't possible until Task 4/5 wire it up; a careful re-read is the available verification here.
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add index.html
+git commit -m "Add lobby screen and leave-to-lobby button markup/CSS"
+```
+
+---
+
+## Task 4: `src/ui/lobby.js` — the Lobby UI module
+
+**Files:**
+- Create: `src/ui/lobby.js`
+
+**Interfaces:**
+- Consumes: `PeerRoom` (Task 1's `createPrivateRoom`/`joinPrivateRoom`/`connect`), the DOM elements from Task 3.
+- Produces: `class Lobby` — `new Lobby({onEnter: (room: PeerRoom) => void})`, `.show()`, `.hide()`, `.playPublic()` (programmatic equivalent of clicking "Play Public," for Task 5's `?peers=N` dev-flag wiring).
+
+- [ ] **Step 1: Implement `src/ui/lobby.js`**
+
+```js
+/**
+ * The pre-game lobby — choose public play, create a private room, or join
+ * one by code, before any WebGPU/game state exists.
+ *
+ * Owns its own DOM interactions and a short-lived `PeerRoom` per attempt.
+ * Public play and a successful private join/create hand that room straight
+ * to `onEnter` and get out of the way — this module never touches the scene,
+ * the engine, or anything game-related. For public play the handed-over
+ * room hasn't even called `connect()` yet (that's `enterGame`'s job, in
+ * `main.js` — see `playPublic()` below for why this module never calls it
+ * itself); for private create/join, `connect()`-equivalent work has already
+ * fully resolved by the time `onEnter` fires, per the design's "don't build
+ * the auto-join trade-off silently, and don't leave a player unsure whether
+ * their private room actually worked" reasoning.
+ */
+
+import { PeerRoom } from "../net/peerRoom.js";
+
+const PRIVATE_ERROR_MESSAGES = {
+    "not-found": "room not found — check the code",
+    full: "that room is full (8/8)",
+    unreachable: "multiplayer unreachable — try again",
+};
+
+export class Lobby {
+    /** @param {{ onEnter: (room: PeerRoom) => void }} opts */
+    constructor(opts) {
+        this.onEnter = opts.onEnter;
+
+        this.root = document.getElementById("lobby");
+        this.actions = document.getElementById("lobby-actions");
+        this.status = document.getElementById("lobby-status");
+        this.codeDisplay = document.getElementById("lobby-code-display");
+        this.codeText = document.getElementById("lobby-code-text");
+        this.startBtn = document.getElementById("lobby-start");
+        this.publicBtn = document.getElementById("lobby-public");
+        this.createBtn = document.getElementById("lobby-create");
+        this.joinBtn = document.getElementById("lobby-join");
+        this.codeInput = /** @type {HTMLInputElement} */ (
+            document.getElementById("lobby-code-input")
+        );
+
+        /** The room a successful `createPrivateRoom()` produced, waiting on the "Start" click. */
+        this._pendingRoom = null;
+        this._busy = false;
+
+        this.publicBtn.addEventListener("click", () => this.playPublic());
+        this.createBtn.addEventListener("click", () => this._createPrivate());
+        this.joinBtn.addEventListener("click", () => this._joinPrivate());
+        this.codeInput.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") this._joinPrivate();
+        });
+        this.startBtn.addEventListener("click", () => {
+            const room = this._pendingRoom;
+            this._pendingRoom = null;
+            this._enter(room);
+        });
+    }
+
+    show() {
+        this._reset();
+        this.root.classList.add("show");
+    }
+
+    hide() {
+        this.root.classList.remove("show");
+    }
+
+    /**
+     * Programmatic equivalent of clicking "Play Public" — public play never
+     * waits on the network (see the module docstring), so this can fire
+     * immediately without an async round-trip.
+     *
+     * Deliberately does NOT call `room.connect()` itself — it hands over a
+     * freshly constructed, not-yet-connected room, and `enterGame` (in
+     * `main.js`) is the one place that ever calls `connect()` on it. Calling
+     * it here too would race a second, concurrent `connect()` attempt
+     * against the same `PeerRoom` instance's internal state (`_conns`,
+     * `this.peer`, its slot-search loop) — `PeerRoom` was never built to
+     * have two `connect()` calls in flight on one instance at once.
+     */
+    playPublic() {
+        const room = new PeerRoom();
+        this._enter(room);
+    }
+
+    _reset() {
+        this._busy = false;
+        this._pendingRoom = null;
+        this._setStatus("");
+        this.actions.classList.remove("lobby-hidden");
+        this.codeDisplay.classList.remove("show");
+        this._setButtonsEnabled(true);
+        this.codeInput.value = "";
+    }
+
+    _setButtonsEnabled(enabled) {
+        this.publicBtn.disabled = !enabled;
+        this.createBtn.disabled = !enabled;
+        this.joinBtn.disabled = !enabled;
+        this.codeInput.disabled = !enabled;
+    }
+
+    _setStatus(text, isError) {
+        this.status.textContent = text;
+        this.status.classList.toggle("error", !!isError);
+    }
+
+    async _createPrivate() {
+        if (this._busy) return;
+        this._busy = true;
+        this._setButtonsEnabled(false);
+        this._setStatus("creating room…");
+
+        const room = new PeerRoom();
+        try {
+            const code = await room.createPrivateRoom();
+            this._pendingRoom = room;
+            this.actions.classList.add("lobby-hidden");
+            this.codeText.textContent = code;
+            this.codeDisplay.classList.add("show");
+            this._setStatus("");
+        } catch (err) {
+            room.dispose();
+            this._setStatus(
+                err.message === "unreachable"
+                    ? "multiplayer unreachable — try again"
+                    : "couldn't create a room — try again",
+                true
+            );
+            this._busy = false;
+            this._setButtonsEnabled(true);
+        }
+    }
+
+    async _joinPrivate() {
+        if (this._busy) return;
+        const code = this.codeInput.value.trim();
+        if (!code) {
+            this._setStatus("enter a room code first", true);
+            return;
+        }
+        this._busy = true;
+        this._setButtonsEnabled(false);
+        this._setStatus("joining…");
+
+        const room = new PeerRoom();
+        try {
+            await room.joinPrivateRoom(code);
+            this._enter(room);
+        } catch (err) {
+            room.dispose();
+            this._setStatus(PRIVATE_ERROR_MESSAGES[err.message] || "couldn't join — try again", true);
+            this._busy = false;
+            this._setButtonsEnabled(true);
+        }
+    }
+
+    _enter(room) {
+        this.hide();
+        this.onEnter(room);
+    }
+}
+```
+
+- [ ] **Step 2: Manual verification**
+
+Run: `npm run dev`, open `http://localhost:5173/` in the browser. This module isn't wired into `main.js` yet (Task 5), so exercise it directly from the console:
+
+```js
+const { Lobby } = await import("/src/ui/lobby.js");
+const lobby = new Lobby({ onEnter: (room) => console.log("entered with room:", room) });
+lobby.show();
+```
+
+Expected: the lobby screen appears (dark gradient, "SNOWFLOW" wordmark, three actions). Click "Create Private Room" — expect a brief "creating room…" status, then the actions row hides and a 5-character code appears with a "Start ▶" button. Click "Start" — expect `"entered with room:"` logged with a `PeerRoom` instance, and the lobby screen disappears. Reload and repeat, this time typing a nonexistent code into "Join" — expect the specific "room not found — check the code" error, buttons re-enabled, lobby still showing.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/ui/lobby.js
+git commit -m "Add the Lobby UI module"
+```
+
+---
+
+## Task 5: Wire the lobby into `src/main.js` — re-enterable boot, leave-to-lobby
+
+**Files:**
+- Modify: `src/main.js`
+
+**Interfaces:**
+- Consumes: `Lobby` (Task 4), `PeerRoom`'s methods (Task 1), the `#leave-room` element (Task 3).
+- The module no longer auto-boots into the game on load — it shows the lobby first. `enterGame(room: PeerRoom)` replaces the body of the old `boot()`, taking an already-constructed `PeerRoom` (public: connecting in the background; private: already connected) instead of constructing its own. It is safely re-callable.
+
+This is the most cross-cutting task in this plan — every engine/scene-scoped side effect the current `boot()` registers (`onChange` subscriptions, the `window.resize` listener) must be tracked and reversed on leave, or a second `enterGame()` call leaks a listener that still closes over the *previous*, disposed engine/scene/terrain/figure. `initInput` (Task 2) and the DOM elements (Task 3) are already safe to reuse across calls; this task is where the remaining leaks get closed.
+
+- [ ] **Step 1: Restructure imports and top-level flow**
+
+Change:
+
+```js
+import { registerShaders } from "./shaders/registry.js";
+import { S, onChange } from "./core/settings.js";
+```
+
+(no change to this specific line — `onChange` is already imported) — but add, right after the existing `PeerRoom`/`NetSync`/`RemotePlayerManager` imports:
+
+```js
+import { PeerRoom } from "./net/peerRoom.js";
+import { NetSync } from "./net/sync.js";
+import { RemotePlayerManager } from "./net/remotePlayers.js";
+import { Lobby } from "./ui/lobby.js";
+```
+
+- [ ] **Step 2: Rename `boot` to `enterGame`, parameterize on `room`, and remove the `?peers` block and the `PeerRoom`/`NetSync` construction line**
+
+Change the function signature and its first lines:
+
+```js
+async function boot() {
+    // Dev convenience: `?peers=N` auto-opens N-1 more windows to this same
+    // page for fast multiplayer iteration without juggling windows by hand.
+    // `autoopened=1` on the opened windows prevents them from opening more.
+    const params = new URLSearchParams(location.search);
+    const peerCount = parseInt(params.get("peers") || "1", 10);
+    if (peerCount > 1 && !params.has("autoopened")) {
+        for (let i = 1; i < peerCount; i++) {
+            window.open(location.pathname + "?autoopened=1", "_blank");
+        }
+    }
+
+    const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById("view"));
+
+    if (!navigator.gpu) {
+        loading.fail("WebGPU is not available in this browser.");
+        return;
+    }
+
+    await loading.phase("creating device", 0.05);
+```
+
+to:
+
+```js
+/**
+ * Boot the WebGPU scene and enter a room. Safe to call more than once — see
+ * `leaveToLobby()` below, which tears down everything this function creates.
+ * @param {PeerRoom} room already-connected (private) or connecting (public).
+ */
+async function enterGame(room) {
+    const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById("view"));
+
+    /** Cleanup callbacks for everything this call registers outside its own scope-local objects. */
+    const cleanups = [];
+
+    await loading.phase("creating device", 0.05);
+```
+
+(The `navigator.gpu` check moves out of this function entirely — see Step 6, it now gates whether the lobby is even shown.)
+
+- [ ] **Step 3: Track the resize listener and settings subscriptions for cleanup**
+
+Change:
+
+```js
+    const applyScale = () => engine.setHardwareScalingLevel(1 / S.resolutionScale);
+    applyScale();
+    onChange("resolutionScale", applyScale);
+    window.addEventListener("resize", () => engine.resize());
+```
+
+to:
+
+```js
+    const applyScale = () => engine.setHardwareScalingLevel(1 / S.resolutionScale);
+    applyScale();
+    cleanups.push(onChange("resolutionScale", applyScale));
+    const onResize = () => engine.resize();
+    window.addEventListener("resize", onResize);
+    cleanups.push(() => window.removeEventListener("resize", onResize));
+```
+
+Change:
+
+```js
+    onChange("showTerrain", (v) => (terrain.mesh.isVisible = v));
+```
+
+to:
+
+```js
+    cleanups.push(onChange("showTerrain", (v) => (terrain.mesh.isVisible = v)));
+```
+
+Change:
+
+```js
+    onChange("showCharacter", (v) => figure.setVisible(v));
+```
+
+to:
+
+```js
+    cleanups.push(onChange("showCharacter", (v) => figure.setVisible(v)));
+```
+
+Change:
+
+```js
+    onChange("showWake", (v) => wake.setEnabled(v));
+```
+
+to:
+
+```js
+    cleanups.push(onChange("showWake", (v) => wake.setEnabled(v)));
+```
+
+- [ ] **Step 4: Take `room` as a parameter instead of constructing it**
+
+Change:
+
+```js
+    // ---------------------------------------------------------- multiplayer
+    const room = new PeerRoom();
+    const net = new NetSync(room);
+```
+
+to:
+
+```js
+    // ---------------------------------------------------------- multiplayer
+    // `room` is passed in already-connected (private rooms) or connecting in
+    // the background (public play) — see `Lobby`, which owns that decision.
+    const net = new NetSync(room);
+```
+
+- [ ] **Step 5: Replace the old blocking-avoidance networking block with a leave-to-lobby-aware version**
+
+Change:
+
+```js
+    // ------------------------------------------------------------ networking
+    // Best-effort: no RTCPeerConnection, an unreachable broker, or every room
+    // slot full all fall back to solo play, with a small transient note.
+    //
+    // Deliberately NOT awaited. `PeerRoom.connect()` can take up to
+    // `maxSlots * CONNECT_TIMEOUT_MS` (up to ~30s) to give up on an
+    // unreachable broker, and this networking block runs before the render
+    // loop starts — awaiting it here would leave the loading screen frozen
+    // for however long that takes, turning a documented, deliberate "fail
+    // silently into solo" posture into a broken-looking boot. The run loop
+    // starts immediately regardless; multiplayer attaches (or shows the
+    // solo-fallback note) whenever the connect attempt actually resolves.
+    const netNote = document.getElementById("net-note");
+    const showNetNote = (text) => {
+        if (!netNote) return;
+        netNote.textContent = text;
+        netNote.classList.add("show");
+        setTimeout(() => netNote.classList.remove("show"), 4000);
+    };
+    if (!window.RTCPeerConnection) {
+        showNetNote("multiplayer unavailable in this browser · playing solo");
+    } else {
+        room.connect().then(() => {
+            // The spec calls out auto-joining a public room as something
+            // that must not happen silently — this is that acknowledgement,
+            // not just the failure-path notes below.
+            const n = room.memberIds.length + 1;
+            showNetNote(`multiplayer connected · ${n} player${n === 1 ? "" : "s"}`);
+        }).catch((err) => {
+            console.debug("[net] multiplayer unavailable:", err);
+            showNetNote("multiplayer unreachable · playing solo");
+        });
+    }
+```
+
+to:
+
+```js
+    // ------------------------------------------------------------ networking
+    // Private rooms arrive already connected (`Lobby` resolved `connect()`-
+    // equivalent work before ever calling `onEnter`). Public rooms arrive
+    // NOT yet connected — `Lobby.playPublic()` deliberately never calls
+    // `room.connect()` itself (calling it twice on one `PeerRoom` would race
+    // two concurrent slot searches against the same internal state), so this
+    // is the one place `connect()` is triggered for the public path.
+    // Deliberately not awaited: this function must not block the loading
+    // screen on it (see the multiplayer plan's own history for why — an
+    // unreachable broker used to freeze boot for up to ~30s here).
+    const netNote = document.getElementById("net-note");
+    const showNetNote = (text) => {
+        if (!netNote) return;
+        netNote.textContent = text;
+        netNote.classList.add("show");
+        setTimeout(() => netNote.classList.remove("show"), 4000);
+    };
+    if (!window.RTCPeerConnection) {
+        showNetNote("multiplayer unavailable in this browser · playing solo");
+    } else {
+        // `room.roomId` is only ever set once `connect()` (or its private-
+        // room equivalent) has actually succeeded — so its presence here
+        // distinguishes "already connected by Lobby" (private) from "not
+        // connected yet, needs triggering" (public) unambiguously.
+        const reportOutcome = () => {
+            const n = room.memberIds.length + 1;
+            showNetNote(`multiplayer connected · ${n} player${n === 1 ? "" : "s"}`);
+        };
+        if (room.roomId) {
+            // Already connected (private room, resolved in the lobby).
+            reportOutcome();
+        } else {
+            room.connect().then(reportOutcome).catch((err) => {
+                console.debug("[net] multiplayer unavailable:", err);
+                showNetNote("multiplayer unreachable · playing solo");
+            });
+        }
+    }
+```
+
+- [ ] **Step 6: Add teardown, `leaveToLobby`, and the new module-load entry point**
+
+Change the very end of the file, from `await loading.done();` through the final `boot().catch(...)` call:
+
+```js
+    await loading.done();
+    setTimeout(() => overlay.resetSpikes(), 800);
+
+    globalThis.SNOWFLOW = {
+        engine, scene, rig, character, figure, contact, spray, wake, spells,
+        overlay, terrain, sky, shadows, post, depthPass,
+        room, net, remotePlayers,
+        S, input, perfStats: stats,
+    };
+}
+
+boot().catch((err) => {
+    console.error(err);
+    loading.fail("Startup failed — see console.");
+});
+```
+
+to:
+
+```js
+    await loading.done();
+    setTimeout(() => overlay.resetSpikes(), 800);
+
+    globalThis.SNOWFLOW = {
+        engine, scene, rig, character, figure, contact, spray, wake, spells,
+        overlay, terrain, sky, shadows, post, depthPass,
+        room, net, remotePlayers,
+        S, input, perfStats: stats,
+    };
+
+    const leaveBtn = document.getElementById("leave-room");
+    if (leaveBtn) leaveBtn.classList.add("show");
+
+    currentSession = {
+        cleanups, engine, scene, room, remotePlayers,
+        stopRenderLoop: () => engine.stopRenderLoop(),
+    };
+}
+
+/** @type {{cleanups: (() => void)[], engine: any, scene: any, room: PeerRoom, remotePlayers: RemotePlayerManager, stopRenderLoop: () => void}|null} */
+let currentSession = null;
+
+/** Tear down everything the current `enterGame()` call created. Safe to call when nothing is active. */
+function teardownCurrentSession() {
+    if (!currentSession) return;
+    const { cleanups, engine, scene, room, remotePlayers, stopRenderLoop } = currentSession;
+    stopRenderLoop();
+    for (const fn of cleanups) fn();
+    if (document.pointerLockElement) document.exitPointerLock();
+    remotePlayers.dispose();
+    room.dispose();
+    scene.dispose();
+    engine.dispose();
+    globalThis.SNOWFLOW = undefined;
+    const leaveBtn = document.getElementById("leave-room");
+    if (leaveBtn) leaveBtn.classList.remove("show");
+    const netNote = document.getElementById("net-note");
+    if (netNote) netNote.classList.remove("show");
+    currentSession = null;
+}
+
+function leaveToLobby() {
+    teardownCurrentSession();
+    lobby.show();
+}
+
+const lobby = new Lobby({
+    onEnter: (room) => {
+        enterGame(room).catch((err) => {
+            console.error(err);
+            loading.fail("Startup failed — see console.");
+        });
+    },
+});
+
+document.getElementById("leave-room")?.addEventListener("click", leaveToLobby);
+
+if (!navigator.gpu) {
+    loading.fail("WebGPU is not available in this browser.");
+} else {
+    // Dev convenience: `?peers=N` auto-opens N-1 more windows to this same
+    // page for fast multiplayer iteration, and auto-selects "Play Public"
+    // in every window (including this one) so testing doesn't need N manual
+    // clicks through the lobby. `autoopened=1` on the opened windows
+    // prevents them from opening further windows of their own.
+    const params = new URLSearchParams(location.search);
+    const peerCount = parseInt(params.get("peers") || "1", 10);
+    if (peerCount > 1 && !params.has("autoopened")) {
+        for (let i = 1; i < peerCount; i++) {
+            window.open(location.pathname + "?autoopened=1", "_blank");
+        }
+    }
+    if (peerCount > 1) {
+        lobby.playPublic();
+    } else {
+        lobby.show();
+    }
+}
+```
+
+Note this drops the `boot()` name and its top-level `.catch(...)` entirely — `enterGame` is now only ever invoked from `Lobby`'s `onEnter` callback, which already has its own `.catch(...)` wired at the call site above, matching what the removed top-level call used to do.
+
+- [ ] **Step 7: Manual end-to-end verification**
+
+Run: `npm run dev`, open `http://localhost:5173/`.
+
+Expected: the lobby screen appears (not the WebGPU scene) — this is the biggest behavior change in the whole plan, confirm it first. Click "Play Public" — expect the existing loading-screen sequence to run, then the game world with the leave-to-lobby button visible in the top-left corner. Click it — expect the render loop to stop, the scene to visually clear/disappear, and the lobby screen to reappear. Click "Create Private Room" — expect a code, click "Start ▶" — expect the game to boot again (a **second** full loading sequence; this is expected, see the Known Risks note below) and enter as anchor of that private room.
+
+Open a second tab, join the same code via "Join Room," confirm both tabs see each other's avatar (same cross-tab verification as the original multiplayer plan). In the first tab, leave to lobby again and click "Play Public" a third time — confirm no duplicated input behavior (mouse look isn't doubled in sensitivity, F1 toggles the overlay exactly once per press, WASD movement isn't doubled) — this is what Task 2's idempotency fix and this task's `cleanups` tracking are both protecting against; a third full boot cycle is the point in this sequence most likely to surface a leaked listener from either of the first two.
+
+**Known risk, not fully verifiable in this environment:** disposing a `WebGPUEngine`/`Scene` and constructing fresh ones against the same `<canvas>` element is a supported Babylon.js pattern, but has not been exercised by any implementer or reviewer of this plan in a real browser (no browser is available in this environment, same limitation as the rest of this project's networking code). If entering a **second** room ever fails to render, hangs on the loading screen, or throws a WebGPU context error, that is the first thing to suspect — check `engine.dispose()`'s actual behavior and whether the WebGPU canvas context needs to be explicitly released/reconfigured before a new `WebGPUEngine` can claim it again.
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add src/main.js
+git commit -m "Wire the lobby into main.js: re-enterable boot, leave-to-lobby"
+```
+
+---
+
+## Self-Review Notes
+
+- **Spec coverage:** lobby screen with three actions (Tasks 3, 4), public play unchanged (Task 5 Step 4-5), private rooms via short codes (Task 1), distinct not-found/full/create-failed/unreachable errors surfaced pre-entry (Tasks 1, 4), leave-to-lobby without reload (Tasks 3, 5) — all covered. Non-goals (room browser, URL links, passwords) confirmed absent from every task.
+- **Placeholder scan:** an earlier draft of Task 5 Step 5 left a stray thinking-out-loud fragment (a `Promise.resolve(...)` line that did nothing) with a note in Step 6 telling the implementer to delete it later — a confusing "write it wrong, fix it two steps later" pattern. Removed during self-review; Step 5's code block is now the direct, complete logic with nothing to delete afterward. No other placeholders found.
+- **Type consistency:** `PeerRoom.createPrivateRoom()`/`joinPrivateRoom()` error `.message` values (`"not-found"`, `"full"`, `"unreachable"`, `"create-failed"`) are consumed identically in `Lobby`'s `PRIVATE_ERROR_MESSAGES` map and its two `catch` blocks — verified consistent. `Lobby`'s `onEnter(room)` contract matches `main.js`'s `enterGame(room)` signature exactly.
+- **Cross-cutting risk:** Task 5 is the only task with a real, unverifiable-in-this-environment technical risk (WebGPU engine disposal/recreation) — flagged prominently in its own verification step rather than buried in a Minor note, since it's the one thing that could make the whole feature not work despite every other piece being individually correct.
+- **Scope:** deliberately avoids `src/ui/overlay.js` (parallel-session conflict) by using a standalone leave button instead of adding a menu item to the existing settings overlay — a scope-narrowing choice made during planning, not an oversight; noted in Global Constraints.
