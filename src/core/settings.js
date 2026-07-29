@@ -8,12 +8,21 @@
  * sampled next frame.
  */
 
+function loadSurfaceTheme() {
+    try {
+        const v = localStorage.getItem("snowflow.surfaceTheme");
+        return v === "sand" || v === "water" ? v : "snow";
+    } catch {
+        return "snow";
+    }
+}
+
 /** @type {Record<string, number|boolean|string>} */
 export const S = {
     // --------------------------------------------------------------- surface
     /** Which map is loaded. Drives the terrain/spell/particle material branch
      *  plus a bundle of atmosphere defaults — see `SURFACE_THEMES` below. */
-    surfaceTheme: "snow", // "snow" | "sand"
+    surfaceTheme: loadSurfaceTheme(), // "snow" | "sand" | "water"
 
     // ---------------------------------------------------------------- quality
     preset: "ultra",
@@ -85,6 +94,11 @@ export const S = {
      * it is a slider rather than a constant.
      */
     waterDepthTint: 1.0,
+
+    // ------------------------------------------------------------------ ocean
+    waveHeight: 1.0,
+    waveChoppiness: 1.0,
+    waveSpeed: 1.0,
 
     // ------------------------------------------------------------------ post
     taa: true,
@@ -186,6 +200,14 @@ export const SCHEMA = [
         ],
     },
     {
+        group: "Ocean",
+        items: [
+            { k: "waveHeight", l: "Wave height", t: "f", min: 0, max: 2, step: 0.01 },
+            { k: "waveChoppiness", l: "Choppiness", t: "f", min: 0, max: 2, step: 0.01 },
+            { k: "waveSpeed", l: "Wave speed", t: "f", min: 0, max: 2, step: 0.01 },
+        ],
+    },
+    {
         group: "Post",
         items: [
             { k: "taa", l: "TAA", t: "b" },
@@ -256,6 +278,14 @@ export const SURFACE_THEMES = {
         // Sand's albedo sits well below snow's near-white, so it needs more
         // exposure and less contrast to read at the same mid-tone.
         exposure: 0.14, contrast: 1.05, bloomStrength: 0.10,
+    },
+    water: {
+        sunElevation: 38, sunIntensity: 4.6, sunTempWarm: 0.15,
+        ambientBlue: 1.3,
+        fogDensity: 0.004, fogHeightFalloff: 0.03,
+        showMountains: false,
+        glintIntensity: 1.1, glintGrazing: 0.5, sssStrength: 0.15,
+        exposure: 0.11, contrast: 1.1, bloomStrength: 0.16,
     },
 };
 

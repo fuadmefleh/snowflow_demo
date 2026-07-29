@@ -33,6 +33,7 @@ import { Overlay } from "./ui/overlay.js";
 import { Sky } from "./render/sky.js";
 import { ShadowSystem } from "./render/shadows.js";
 import { Terrain } from "./terrain/terrain.js";
+import { Ocean } from "./terrain/ocean.js";
 import { DepthPass } from "./render/depthPass.js";
 import { PostChain } from "./post/postChain.js";
 import { whenReady } from "./core/gpuUtil.js";
@@ -128,41 +129,50 @@ async function boot() {
     // scheduling.
     const depthPass = new DepthPass(scene);
 
-    // -------------------------------------------------------------- terrain
-    await loading.phase("baking heightfield", 0.34);
-    const terrain = new Terrain(scene, sky, shadows);
-    terrain.mesh.renderingGroupId = 1;
-    await terrain.build();
-    onChange("showTerrain", (v) => (terrain.mesh.isVisible = v));
-    depthPass.registerCaster(terrain.mesh, terrain.makePrepassMaterial());
+    // -------------------------------------------------------------- world
+    // "world" is either a Terrain (snow/sand) or an Ocean (water) — both
+    // expose the same heightAt/normalAt/isLand/mesh/material/update/dispose
+    // shape, so everything below this point is written against `world` and
+    // does not know which one it was handed.
+    const isWater = S.surfaceTheme === "water";
+    await loading.phase(isWater ? "raising the sea" : "baking heightfield", 0.34);
+
+    let world;
+    if (isWater) {
+        world = new Ocean(scene, sky, shadows);
+        world.mesh.renderingGroupId = 1;
+        depthPass.registerCaster(world.mesh, world.makePrepassMaterial());
+    } else {
+        world = new Terrain(scene, sky, shadows);
+        world.mesh.renderingGroupId = 1;
+        await world.build();
+        onChange("showTerrain", (v) => (world.mesh.isVisible = v));
+        depthPass.registerCaster(world.mesh, world.makePrepassMaterial());
+    }
 
     await loading.phase("placing character", 0.62);
 
-    const character = new CharacterController(terrain);
+    const character = new CharacterController(world);
     character.position.set(0, 0, 0);
-    character.position.y = terrain.heightAt(0, 0);
+    character.position.y = world.heightAt(0, 0);
 
     // The figure: skeleton, garment simulation, shell fur.
-    const figure = new Character(scene, terrain, sky, shadows, character);
+    const figure = new Character(scene, world, sky, shadows, character);
     onChange("showCharacter", (v) => figure.setVisible(v));
     figure.registerPrepass(depthPass);
 
     // Airborne snow: footfall kick now, the surf plume and spell spray later.
-    const spray = new SprayField(scene, terrain, sky, shadows);
-
-    // ---------------------------------------------------------- multiplayer
-    const room = new PeerRoom();
-    const net = new NetSync(room);
-    // Local writers relay through here instead of straight to terrain.deform,
-    // so every local brush (feet, wake, spells) reaches other peers uniformly.
-    const relayedDeform = net.wrapDeform(terrain.deform);
+    const spray = new SprayField(scene, world, sky, shadows);
 
     // Feet and the surf groove write into the terrain state buffer through
-    // here — via `relayedDeform`, so every local stamp also reaches peers.
-    const contact = new SnowContact(character, relayedDeform, figure.figure, spray);
+    // here — only meaningful where there is a deformable terrain buffer.
+    // Water has no equivalent yet (Task 11 adds `OceanContact`), so on the
+    // water branch this stays null rather than constructing `SnowContact`
+    // against `Ocean`'s no-op `deform` stub.
+    let contact = null;
 
     // The breaking wave, its bow crest and the plume it sheds.
-    const wake = new SurfWake(scene, sky, shadows, character, spray, terrain);
+    const wake = new SurfWake(scene, sky, shadows, character, spray, world);
     onChange("showWake", (v) => wake.setEnabled(v));
     wake.registerPrepass(depthPass);
 
@@ -170,30 +180,56 @@ async function boot() {
     // one of them writes into the same terrain state buffer the feet and the
     // wake do, and lights the snow through the same four-slot pool.
     const spells = new SpellSystem(
-        scene, sky, shadows, terrain, character, figure.figure, rig, spray
+        scene, sky, shadows, world, character, figure.figure, rig, spray
     );
-    spells.ctx.deform = relayedDeform;
     // Every surface a spell can light.
     spells.addConsumers(
-        terrain.material, figure.bodyMat, figure.clothMat,
+        world.material, figure.bodyMat, figure.clothMat,
         wake.material, spray.material
     );
     spells.registerPrepass(depthPass);
 
-    const remotePlayers = new RemotePlayerManager(
-        scene, terrain, sky, shadows, depthPass, spray,
-        { water: spells.water, crystals: spells.crystals, lights: spells.lights },
-        4
-    );
-    spells.onCast = (key, params) => net.relaySpell(key, params);
-    net.onPeerJoined = (peerId, palette) => remotePlayers.spawn(peerId, palette);
-    net.onPeerLeft = (peerId) => remotePlayers.despawn(peerId);
-    net.onMotion = (peerId, snapshot) => remotePlayers.applyMotion(peerId, snapshot);
-    net.onBrush = (peerId, args) => terrain.deform.brush(...args);
-    net.onSpell = (peerId, key, params) => remotePlayers.applySpell(peerId, key, params);
+    // ---------------------------------------------------------- multiplayer
+    // Solo-only on the water map for this pass: what a remote player's
+    // swim/dive state even means, and whether brush-relay events sent to
+    // `Ocean.deform`'s no-op stub could confuse a receiving peer, is
+    // genuinely undesigned territory — out of scope for this plan (see the
+    // design spec's "Multiplayer/networking (unrelated to this feature)"
+    // note). Every construction and run-loop call site below is gated
+    // behind `!isWater`.
+    let room = null;
+    let net = null;
+    let remotePlayers = null;
+
+    if (!isWater) {
+        room = new PeerRoom();
+        net = new NetSync(room);
+        // Local writers relay through here instead of straight to
+        // world.deform, so every local brush (feet, wake, spells) reaches
+        // other peers uniformly.
+        const relayedDeform = net.wrapDeform(world.deform);
+
+        // Feet and the surf groove write into the terrain state buffer
+        // through here — via `relayedDeform`, so every local stamp also
+        // reaches peers.
+        contact = new SnowContact(character, relayedDeform, figure.figure, spray);
+        spells.ctx.deform = relayedDeform;
+
+        remotePlayers = new RemotePlayerManager(
+            scene, world, sky, shadows, depthPass, spray,
+            { water: spells.water, crystals: spells.crystals, lights: spells.lights },
+            4
+        );
+        spells.onCast = (key, params) => net.relaySpell(key, params);
+        net.onPeerJoined = (peerId, palette) => remotePlayers.spawn(peerId, palette);
+        net.onPeerLeft = (peerId) => remotePlayers.despawn(peerId);
+        net.onMotion = (peerId, snapshot) => remotePlayers.applyMotion(peerId, snapshot);
+        net.onBrush = (peerId, args) => world.deform.brush(...args);
+        net.onSpell = (peerId, key, params) => remotePlayers.applySpell(peerId, key, params);
+    }
 
     // The rig needs ground heights to keep the spring arm above the snow.
-    rig.groundAt = (x, z) => terrain.heightAt(x, z);
+    rig.groundAt = (x, z) => world.heightAt(x, z);
 
     const post = new PostChain(scene, rig.camera, depthPass, sky);
 
@@ -205,8 +241,8 @@ async function boot() {
     await loading.phase("compiling pipelines", 0.78);
     shadows.update(rig.camera, sky.sunDir);
     sky.render(rig, 0);
-    await terrain.warmUp();
-    terrain.update(rig.camera.position, character.position, 0);
+    await world.warmUp();
+    world.update(rig.camera.position, character.position, 0);
     figure.update(0);
     figure.sync(rig.camera.position);
     await figure.warmUp();
@@ -247,26 +283,31 @@ async function boot() {
     // silently into solo" posture into a broken-looking boot. The run loop
     // starts immediately regardless; multiplayer attaches (or shows the
     // solo-fallback note) whenever the connect attempt actually resolves.
-    const netNote = document.getElementById("net-note");
-    const showNetNote = (text) => {
-        if (!netNote) return;
-        netNote.textContent = text;
-        netNote.classList.add("show");
-        setTimeout(() => netNote.classList.remove("show"), 4000);
-    };
-    if (!window.RTCPeerConnection) {
-        showNetNote("multiplayer unavailable in this browser · playing solo");
-    } else {
-        room.connect().then(() => {
-            // The spec calls out auto-joining a public room as something
-            // that must not happen silently — this is that acknowledgement,
-            // not just the failure-path notes below.
-            const n = room.memberIds.length + 1;
-            showNetNote(`multiplayer connected · ${n} player${n === 1 ? "" : "s"}`);
-        }).catch((err) => {
-            console.debug("[net] multiplayer unavailable:", err);
-            showNetNote("multiplayer unreachable · playing solo");
-        });
+    // Solo-only on the water map (see the "multiplayer" section above) — skip
+    // the connect attempt and its notes entirely rather than showing a
+    // misleading "playing solo" note for a map that never tries to connect.
+    if (!isWater) {
+        const netNote = document.getElementById("net-note");
+        const showNetNote = (text) => {
+            if (!netNote) return;
+            netNote.textContent = text;
+            netNote.classList.add("show");
+            setTimeout(() => netNote.classList.remove("show"), 4000);
+        };
+        if (!window.RTCPeerConnection) {
+            showNetNote("multiplayer unavailable in this browser · playing solo");
+        } else {
+            room.connect().then(() => {
+                // The spec calls out auto-joining a public room as something
+                // that must not happen silently — this is that acknowledgement,
+                // not just the failure-path notes below.
+                const n = room.memberIds.length + 1;
+                showNetNote(`multiplayer connected · ${n} player${n === 1 ? "" : "s"}`);
+            }).catch((err) => {
+                console.debug("[net] multiplayer unavailable:", err);
+                showNetNote("multiplayer unreachable · playing solo");
+            });
+        }
     }
 
     // ------------------------------------------------------------- run loop
@@ -289,12 +330,14 @@ async function boot() {
         const tFrame = performance.now();
 
         character.update(dt, rig);
-        terrain.heightfield.clampToPlayArea(character.position);
+        // Play-area clamping is tied to the land heightfield's fixed radius;
+        // the water map has no such bound (yet), so this stays land-only.
+        if (!isWater) world.heightfield.clampToPlayArea(character.position);
         // Pose and simulate before the contact pass: the footprints are stamped
         // at the boot's actual planted position, which only exists once the
         // figure has been solved.
         figure.update(dt);
-        contact.update(dt);
+        if (contact) contact.update(dt);
         const tChar = performance.now();
 
         _vel.copyFrom(character.velocity);
@@ -312,15 +355,17 @@ async function boot() {
         // cascade matrices; before the terrain, so the brushes every spell
         // writes are in the staging array when the simulation pass runs.
         spells.update(dt, rig.camera.position);
-        net.maybeSendMotion(dt, character);
-        remotePlayers.update(dt);
+        if (!isWater) {
+            net.maybeSendMotion(dt, character);
+            remotePlayers.update(dt);
+        }
         const tSpells = performance.now();
-        terrain.update(rig.camera.position, character.position, dt);
+        world.update(rig.camera.position, character.position, dt);
         const tTerrain = performance.now();
         // After the shadow refit, so the figure's uniforms carry this frame's
         // cascade matrices rather than last frame's.
         figure.sync(rig.camera.position);
-        remotePlayers.sync(rig.camera.position);
+        if (!isWater) remotePlayers.sync(rig.camera.position);
         // Before the spray: the wake decides where its own lip is, and the
         // grains it sheds have to be in the pool before the pool is uploaded.
         wake.update(dt, rig.camera.position);
@@ -341,7 +386,7 @@ async function boot() {
 
         endFrameDraws();
         stats.triangles =
-            (terrain.mesh.metadata ? terrain.mesh.metadata.triangles : 0) +
+            (world.mesh.metadata ? world.mesh.metadata.triangles : 0) +
             (S.showCharacter ? figure.triangles : 0) +
             (wake.mesh.isVisible ? wake.mesh.metadata.triangles : 0) +
             spells.triangles +
@@ -359,7 +404,10 @@ async function boot() {
 
     globalThis.SNOWFLOW = {
         engine, scene, rig, character, figure, contact, spray, wake, spells,
-        overlay, terrain, sky, shadows, post, depthPass,
+        overlay, terrain: world, sky, shadows, post, depthPass,
+        // Only constructed on the land branch — see the "multiplayer" section
+        // in boot(). null on the water map rather than referencing variables
+        // that were never assigned.
         room, net, remotePlayers,
         S, input, perfStats: stats,
     };

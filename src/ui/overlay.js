@@ -194,10 +194,24 @@ export class Overlay {
         mp.className = "presets";
         el.appendChild(mp);
         this.themeBtns = {};
-        for (const name of ["snow", "sand"]) {
+        for (const name of ["snow", "sand", "water"]) {
             const b = document.createElement("button");
             b.textContent = name;
             b.onclick = () => {
+                // Water uses a wholly different world object (`Ocean` vs.
+                // `Terrain`) constructed once at boot — switching into or out
+                // of it isn't a settings tweak, it's a reboot. Snow <-> sand
+                // both stay on `Terrain` and can still hot-swap.
+                const crossesWater = name === "water" || S.surfaceTheme === "water";
+                if (crossesWater && name !== S.surfaceTheme) {
+                    try {
+                        localStorage.setItem("snowflow.surfaceTheme", name);
+                    } catch {
+                        /* storage unavailable — the reload will just land back on snow */
+                    }
+                    location.reload();
+                    return;
+                }
                 applyTheme(name);
                 this._syncThemes();
                 this._syncWidgets();
