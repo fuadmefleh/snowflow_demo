@@ -266,11 +266,16 @@ export class CharacterController {
         }
 
         // Buoyancy: ease toward the local wave height unless actively diving.
+        // Two-sided on purpose — a moving wave field means the character can
+        // end up above the local surface just as easily as below it (riding
+        // a crest, walking off a ledge over water), and this spring term
+        // already reverses sign correctly in that case (`waveY - position.y`
+        // goes negative), so there is nothing to gate on being underwater.
+        // A one-sided version that only pulled up left a character stranded
+        // motionless above the surface forever once it got there.
         if (!input.dive) {
             const waveY = this.terrain.heightAt(this.position.x, this.position.z);
-            if (this.position.y < waveY - 0.05) {
-                this.velocity.y += (waveY - this.position.y) * BUOYANCY_RATE * h;
-            }
+            this.velocity.y += (waveY - this.position.y) * BUOYANCY_RATE * h;
         }
     }
 
