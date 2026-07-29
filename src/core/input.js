@@ -35,13 +35,19 @@ const LOOK_SCALE = 0.0022;
 
 /** @type {(() => void)|null} */
 let onToggleOverlay = null;
+let _initialized = false;
 
 /**
+ * Safe to call more than once (e.g. after leaving a room and entering a new
+ * one) — only the first call attaches DOM listeners; every call refreshes
+ * `onToggleOverlay` to point at the current session's overlay.
  * @param {HTMLCanvasElement} canvas
  * @param {{ onToggleOverlay?: () => void }} [hooks]
  */
 export function initInput(canvas, hooks) {
     onToggleOverlay = hooks?.onToggleOverlay ?? null;
+    if (_initialized) return;
+    _initialized = true;
 
     canvas.addEventListener("click", () => {
         if (!input.locked) canvas.requestPointerLock();
