@@ -31,6 +31,21 @@ export class PeerRoom {
         this.roomId = null;
         /** @type {Map<string, {events: any, state: any}>} */
         this._conns = new Map();
+        /**
+         * Peer ids `onPeerJoined` has already fired for.
+         *
+         * Deliberately separate from `_conns` — `_conns` gets an entry the
+         * moment *either* the events or the state connection for a peer
+         * exists, and those two connections race (a fellow member's state
+         * channel typically finishes connecting well before their first
+         * real *event* message arrives, since events are gameplay-driven and
+         * state is opened unconditionally and immediately). Keying
+         * "have we announced this peer" off `_conns.has(...)` meant the
+         * state channel would silently win that race and `onPeerJoined`
+         * would never fire. This set is the one source of truth for that
+         * question instead.
+         */
+        this._joinedPeers = new Set();
 
         this.onPeerJoined = null;
         this.onPeerLeft = null;
@@ -141,7 +156,7 @@ export class PeerRoom {
         this._conns.set(anchorId, { events: anchorEvents, state: null });
         this._attachEvents(anchorId, anchorEvents);
         this._openStateChannel(anchorId);
-        if (this.onPeerJoined) this.onPeerJoined(anchorId);
+        this._announceJoin(anchorId);
 
         // Connect to every other member the anchor told us about.
         for (const memberId of helloResult.members) {
@@ -149,6 +164,22 @@ export class PeerRoom {
             this._connectToPeer(memberId);
         }
         return "joined";
+    }
+
+    /**
+     * Fire `onPeerJoined` for `peerId` exactly once, ever.
+     *
+     * The three places a peer can first become known — the anchor's hello
+     * handshake, a direct incoming mesh connection, and this side initiating
+     * a connection via `_connectToPeer` — all funnel through here instead of
+     * each keeping (and getting wrong) their own "have I seen this peer"
+     * check. See the `_joinedPeers` field comment in the constructor for why
+     * `_conns.has(peerId)` is not a safe substitute for that check.
+     */
+    _announceJoin(peerId) {
+        if (this._joinedPeers.has(peerId)) return;
+        this._joinedPeers.add(peerId);
+        if (this.onPeerJoined) this.onPeerJoined(peerId);
     }
 
     /** Anchor-side: react to incoming connections (both roles use this). */
@@ -183,7 +214,7 @@ export class PeerRoom {
                     this._conns.set(conn.peer, { events: conn, state: null });
                     this._attachEvents(conn.peer, conn);
                     this._openStateChannel(conn.peer);
-                    if (this.onPeerJoined) this.onPeerJoined(conn.peer);
+                    this._announceJoin(conn.peer);
                     return;
                 }
                 // Not a hello — this is a fellow mesh member connecting
@@ -199,10 +230,11 @@ export class PeerRoom {
                 // in a 2-person room is the anchor <-> joiner pair, both of
                 // which already fire onPeerJoined elsewhere), which is why
                 // this needs a 3-tab test, not a 2-tab one, to catch.
-                const isNewPeer = !this._conns.has(conn.peer);
-                if (isNewPeer) this._conns.set(conn.peer, { events: conn, state: null });
+                if (!this._conns.has(conn.peer)) {
+                    this._conns.set(conn.peer, { events: conn, state: null });
+                }
                 this._attachEvents(conn.peer, conn);
-                if (isNewPeer && this.onPeerJoined) this.onPeerJoined(conn.peer);
+                this._announceJoin(conn.peer);
                 if (this.onEvent) this.onEvent(conn.peer, msg.type, msg.payload);
             });
         });
@@ -215,7 +247,7 @@ export class PeerRoom {
             this._conns.set(peerId, { events, state: this._conns.get(peerId)?.state || null });
             this._attachEvents(peerId, events);
             this._openStateChannel(peerId);
-            if (this.onPeerJoined) this.onPeerJoined(peerId);
+            this._announceJoin(peerId);
         });
     }
 
