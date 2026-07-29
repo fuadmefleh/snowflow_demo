@@ -60,6 +60,15 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     let V = normalize(uniforms.cameraPos - world);
     let L = uniforms.sunDir;
 
+    // World-space pixel footprint, taken unconditionally in uniform control
+    // flow. `snowGlints` below sits behind an `if`, and WGSL forbids
+    // `dpdx`/`dpdy` under non-uniform control flow — see the same note in
+    // snow.fragment.wgsl, where the footprint is taken up front for exactly
+    // this reason.
+    let ddxW = dpdx(world);
+    let ddyW = dpdy(world);
+    let footprint = max(length(vec2f(length(ddxW.xz), length(ddyW.xz))), 1e-4);
+
     // Normal from a central difference of the same height function the mesh
     // is displaced by — same reconstruction, so shading agrees with geometry.
     let e = 0.6;
@@ -70,7 +79,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     let N = normalize(vec3f(-hx / (2.0 * e), 1.0, -hz / (2.0 * e)));
 
     let bump = oceanIslandBump(world.x, world.z);
-    let land = smoothstep(3.0, 0.5, bump); // 1 = open water, 0 = solid island
+    // `smoothstep` is spec-undefined when edge0 > edge1 (see the note in
+    // lib/atmosphere.wgsl), so this is built as the complement of an
+    // ascending edge rather than a descending one.
+    let land = 1.0 - smoothstep(0.5, 3.0, bump); // 1 = open water, 0 = solid island
 
     let NdotL = dot(N, L);
     let NdotV = clamp(dot(N, V), 1e-4, 1.0);
@@ -125,17 +137,18 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     var color = mix(rockColor, waterColor, land);
 
     if (uniforms.spellLightCount > 0.5) {
-        color += spellLighting(
-            world, N, V, mix(rockCol, deepWater, land), 0.3,
-            0.6, 1.2,
+        // Water and rock are both non-snow surfaces, so this uses the same
+        // helper the water/ice materials do — diffuse plus a GGX lobe, no
+        // snow-tuned subsurface tint — rather than `spellLighting`, which is
+        // for snow (see the doc comment in lib/spellLights.wgsl).
+        color += spellLightingSurface(
+            world, N, V, mix(rockCol, deepWater, land),
+            vec3f(0.02), 0.05, 0.35,
             uniforms.spellLightPos, uniforms.spellLightCol, uniforms.spellLightCount
         );
     }
 
     if (uniforms.glintIntensity > 0.001 && land > 0.5) {
-        let ddxW = dpdx(world);
-        let ddyW = dpdy(world);
-        let footprint = max(length(vec2f(length(ddxW.xz), length(ddyW.xz))), 1e-4);
         let g = snowGlints(world.xz, N, V, L, footprint, uniforms.glintIntensity, uniforms.glintGrazing);
         color += sun * g * shadow * 0.7;
     }
