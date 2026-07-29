@@ -66,7 +66,6 @@ import bloomDownFrag from "../shaders/post/bloomDown.fragment.wgsl?raw";
 import bloomBlurFrag from "../shaders/post/bloomBlur.fragment.wgsl?raw";
 import dofFrag from "../shaders/post/dof.fragment.wgsl?raw";
 import tonemapFrag from "../shaders/post/tonemap.fragment.wgsl?raw";
-import underwaterFrag from "../shaders/post/underwater.fragment.wgsl?raw";
 import sharpenFrag from "../shaders/post/sharpen.fragment.wgsl?raw";
 
 const TONEMAP_MODES = { agx: 0, aces: 1, none: 2 };
@@ -91,7 +90,6 @@ function registerPostShaders() {
     ShaderStore.ShadersStoreWGSL["snowBloomBlurPixelShader"] = bloomBlurFrag;
     ShaderStore.ShadersStoreWGSL["snowDofPixelShader"] = dofFrag;
     ShaderStore.ShadersStoreWGSL["snowTonemapPixelShader"] = tonemapFrag;
-    ShaderStore.ShadersStoreWGSL["snowUnderwaterPixelShader"] = underwaterFrag;
     ShaderStore.ShadersStoreWGSL["snowSharpenPixelShader"] = sharpenFrag;
 }
 
@@ -125,10 +123,6 @@ export class PostChain {
 
         /** Eased focal distance, metres. Tracks the spring arm. */
         this.focusDist = 6.2;
-
-        /** 0..1, written each frame on the water map. Drives the underwater tint. */
-        this.underwaterAmount = 0;
-        this.underwaterColor = new Color3(0.05, 0.22, 0.26);
 
         this._frame = 0;
         this._historyValid = 0;
@@ -175,8 +169,6 @@ export class PostChain {
             ["exposure", "contrast", "mode", "grainAmount", "time", "vignette",
              "speedStreak", "bloomAmount", "shaftAmount"],
             ["bloomNear", "bloomFar", "shaftsTex"], Constants.TEXTURETYPE_HALF_FLOAT);
-        this.underwater = this._pass("snowUnderwater", 1.0, ["amount", "fogColor"], [],
-            Constants.TEXTURETYPE_UNSIGNED_BYTE);
         this.sharpen = this._pass("snowSharpen", 1.0, ["invRes", "amount"], [],
             // The last stage before the swapchain, and the only one working on
             // display-encoded values — eight bits is exactly what it needs.
@@ -184,7 +176,7 @@ export class PostChain {
 
         this.passes = [
             this.ssr, this.taa, this.shafts, this.bloomA, this.bloomB,
-            this.bloomC, this.dof, this.composite, this.underwater, this.sharpen,
+            this.bloomC, this.dof, this.composite, this.sharpen,
         ];
 
         this._bind();
@@ -344,11 +336,6 @@ export class PostChain {
             e.setTextureFromPostProcessOutput("shaftsTex", this.shafts);
         };
 
-        this.underwater.onApply = (e) => {
-            e.setFloat("amount", this.underwaterAmount);
-            e.setColor3("fogColor", this.underwaterColor);
-        };
-
         this.sharpen.onApply = (e) => {
             e.setVector2("invRes", this._invRes);
             e.setFloat("amount", S.sharpen ? S.sharpenStrength : 0);
@@ -454,11 +441,6 @@ export class PostChain {
     /** Discard the temporal history — after a teleport, or a resolution change. */
     resetHistory() {
         this._historyValid = 0;
-    }
-
-    /** @param {number} amount 0..1, ramping the underwater desaturate+tint pass. */
-    setUnderwater(amount) {
-        this.underwaterAmount = amount;
     }
 
     dispose() {

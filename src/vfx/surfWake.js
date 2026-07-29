@@ -279,7 +279,7 @@ export class SurfWake {
         // Below a walking pace there is nothing being displaced, and laying
         // samples anyway leaves a knot of overlapping wall wherever the player
         // coasted to a stop.
-        const active = ch.surf > 0.06 && ch.speed > 1.6 && !ch.diving;
+        const active = ch.surf > 0.06 && ch.speed > 1.6;
 
         if (active) {
             if (!this._active) this._maybeRestart();

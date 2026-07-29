@@ -12,7 +12,11 @@
  */
 import { Vector2 } from "@babylonjs/core/Maths/math.vector.js";
 
-const BASE_WAVELENGTH = 38; // metres
+// Shallow-shoal chop, not open-ocean swell: short wavelength, modest
+// amplitude, so the water reads as a thin skin over the (implied) sand/snow
+// bed rather than something with a basin to fall away into.
+const BASE_WAVELENGTH = 10; // metres
+const BASE_AMPLITUDE = 0.05; // metres, the leading term's amplitude at ampScale=1
 const TWO_PI = Math.PI * 2;
 
 // Keep these four rows numerically identical to the four unrolled blocks in
@@ -25,7 +29,7 @@ const WAVE_SPD_FRAC = [1.0, 1.3, 1.7, 2.3];
 const WAVE_SEED = [0.0, 1.7, 3.1, 4.6];
 
 export const MAX_WAVE_AMPLITUDE =
-    0.9 * (WAVE_AMP_FRAC[0] + WAVE_AMP_FRAC[1] + WAVE_AMP_FRAC[2] + WAVE_AMP_FRAC[3]);
+    BASE_AMPLITUDE * (WAVE_AMP_FRAC[0] + WAVE_AMP_FRAC[1] + WAVE_AMP_FRAC[2] + WAVE_AMP_FRAC[3]);
 
 /** @returns {number} metres, the wave surface's height above y=0 at (x,z,t). */
 export function waveHeight(x, z, t, windAngleRad, ampScale, speedScale) {
@@ -36,7 +40,7 @@ export function waveHeight(x, z, t, windAngleRad, ampScale, speedScale) {
         const dz = Math.cos(ang);
         const wavelength = BASE_WAVELENGTH * WAVE_WL_FRAC[i];
         const k = TWO_PI / wavelength;
-        const amp = 0.9 * WAVE_AMP_FRAC[i] * ampScale;
+        const amp = BASE_AMPLITUDE * WAVE_AMP_FRAC[i] * ampScale;
         const omega = k * WAVE_SPD_FRAC[i] * speedScale;
         h += amp * Math.sin(k * (dx * x + dz * z) + omega * t + WAVE_SEED[i]);
     }
