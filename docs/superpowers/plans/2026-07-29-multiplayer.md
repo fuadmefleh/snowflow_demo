@@ -1041,11 +1041,21 @@ export class PeerRoom {
                 }
                 // Not a hello — this is a fellow mesh member connecting
                 // directly (see `_connectToPeer`), and `msg` is its first
-                // real event. Wire ongoing handling, then deliver this one.
-                if (!this._conns.has(conn.peer)) {
-                    this._conns.set(conn.peer, { events: conn, state: null });
-                }
+                // real event. `_connectToPeer` fires `onPeerJoined` on the
+                // *initiating* side; this is the receiving side, and without
+                // firing it here too, any room with 3+ members would leave
+                // non-anchor members silently blind to new joiners who
+                // connect to them but aren't the anchor or the initiator —
+                // the anchor and the joiner itself would both know, but a
+                // third member would never spawn that joiner's avatar. A
+                // 2-person room never exercises this path (the only "join"
+                // in a 2-person room is the anchor <-> joiner pair, both of
+                // which already fire onPeerJoined elsewhere), which is why
+                // this needs a 3-tab test, not a 2-tab one, to catch.
+                const isNewPeer = !this._conns.has(conn.peer);
+                if (isNewPeer) this._conns.set(conn.peer, { events: conn, state: null });
                 this._attachEvents(conn.peer, conn);
+                if (isNewPeer && this.onPeerJoined) this.onPeerJoined(conn.peer);
                 if (this.onEvent) this.onEvent(conn.peer, msg.type, msg.payload);
             });
         });
@@ -1139,9 +1149,9 @@ export class PeerRoom {
 }
 ```
 
-- [ ] **Step 2: Manual two-tab verification**
+- [ ] **Step 2: Manual two-tab and three-tab verification**
 
-Run: `npm run dev`. Open `http://localhost:5173/` in two separate browser tabs (not the same tab twice — each needs its own `Peer`), with the devtools console open in both.
+Run: `npm run dev`. Open `http://localhost:5173/` in three separate browser tabs (not the same tab twice — each needs its own `Peer`), with the devtools console open in all three. The third tab exists specifically to catch a join-notification bug that only manifests with 3+ members — a 2-tab test cannot see it (see the note after the two-tab steps below).
 
 In tab 1's console:
 ```js
@@ -1164,6 +1174,17 @@ Expected: `tab2 anchor: false room: snowflow-room-0 members: ["snowflow-room-0"]
 Then in tab 1: `room1.broadcastEvent("test", {hi: 1})`. Expected in tab 2 (after setting `room2.onEvent = (id, type, payload) => console.log("tab2 got", type, payload, "from", id)` beforehand): `tab2 got test {hi: 1} from snowflow-room-0`.
 
 Then test the reverse direction — the anchor receiving from a joined member, which exercises the hello-handoff path in `_wireIncoming` (this is the direction an earlier version of this code double-fired `onEvent` on): in tab 2, `room2.broadcastEvent("test2", {hi: 2})`. In tab 1 (after setting `room1.onEvent = (id, type, payload) => console.log("tab1 got", type, payload, "from", id)` beforehand), expect the log to appear **exactly once**: `tab1 got test2 {hi: 2} from <tab2's id>`.
+
+**Now the three-tab check.** In tab 3's console:
+```js
+const room3 = new (await import("/src/net/peerRoom.js")).PeerRoom();
+room3.onPeerJoined = (id) => console.log("tab3: joined by", id);
+await room3.connect();
+console.log("tab3 anchor:", room3.isAnchor, "members:", room3.memberIds);
+```
+Expected: `tab3 anchor: false members: [<tab1's id>, <tab2's id>]` (tab 3 discovers both existing members via the anchor's welcome message and connects to each). Tab 1's console should log `tab1: joined by <tab3's id>` (the anchor always learns about every joiner via hello) and tab 3's own connections to tab 1/tab 2 fire `onPeerJoined` on tab 3's own side per member it connects to (already covered by `_connectToPeer`).
+
+The check that actually matters: **tab 2's console** (tab 2 is not the anchor and did not initiate the connection to tab 3 — tab 3 connected to it) should also log `tab2: joined by <tab3's id>` (using the `onPeerJoined` handler set on `room2` earlier). If this log is missing, the non-hello branch of `_wireIncoming` isn't firing `onPeerJoined` for peers who connect to a non-anchor member, and tab 2 will never spawn tab 3's avatar even though it receives tab 3's motion/brush/spell events.
 
 Close tab 1. Expected in tab 2's console: `tab2: peer left` (wire this via `room2.onPeerLeft = id => console.log("tab2: peer left", id)` before closing) — confirms disconnect detection.
 
@@ -1927,7 +1948,10 @@ git commit -m "Add ?peers=N dev flag to auto-open multiple local windows"
 ## Self-Review Notes
 
 - **Spec coverage:** room bootstrap/failover (Task 6), 8-player cap + 5-slot search (Task 6), motion/brush/spell channels (Tasks 1, 7, 9), remote rendering via existing `Character`/`Figure`/spell modules (Tasks 4, 8), palette distinction (Task 2), 4-shadow-caster cap (Tasks 4, 8), blank-terrain late joiners (implicit — no snapshot-transfer code was written, matching the spec), input clamping (Task 1, applied in Task 7's dispatch), solo fallback (Tasks 9, 10), manual test plan incl. two-tab and dev multi-window (Tasks 6, 7, 9, 11) — all covered.
-- **Placeholder scan:** the `contact_deform_override: { ... }` block in Task 9 Step 2 is intentionally a *removal marker*, not left-behind code — the step explicitly instructs deleting it; flagging this here in case a fresh implementer skims past the instruction to delete it.
+- **Placeholder scan:** clean — no TBD/TODO markers or dead labels found (an earlier draft's `contact_deform_override` removal marker in Task 9 was cleaned up before dispatch, during the pre-execution scan below).
 - **Type consistency:** the motion-snapshot field names (`x,y,z,vx,vz,ax,az,facing,surf,lean,carve,gaitPhase,stepping,speed,cast,cax,cay,caz`) are identical across `protocol.js` (Task 1), `interp.js` (Task 3), `sync.js`'s `maybeSendMotion` (Task 7), and `remotePlayers.js`'s `applyMotion`/`_interpolate` (Task 8) — verified consistent.
 - **Scope:** this is one cohesive subsystem (per the approved spec) rather than independent subsystems, so it stays a single plan; task boundaries were drawn at "reviewer could approve/reject independently" points (each new module, each existing-file touch, the final wiring, and the two small UX additions).
 - **Pre-execution scan (2026-07-29):** re-read Task 8 before dispatch and found `RemotePlayer.update()` manually re-implementing `Character.update()`'s body (figure pose, cloth settle, solver, transform upload) instead of just calling it — pure duplication a task reviewer would flag. Fixed in the plan directly: `update()` now calls `this.character.update(dt)`, and the now-redundant `this._needSettle` field was removed. No other cross-task conflicts or plan/rubric contradictions found.
+- **Mid-execution fixes during Task 6 (2026-07-29):** the Task 6 implementer's careful manual trace (no live browser available to test against) surfaced two real bugs in this plan's own `_wireIncoming()` reference code, both fixed directly in the plan and then applied to the implementation:
+  1. `_wireIncoming` registered its own `data`/`close` listeners on every incoming "events" connection AND called `_attachEvents` (which registers its own) from inside the hello branch — double-registration meant `onEvent` fired twice for every message from a directly-joined member. Fixed by switching to `conn.once("data", ...)` to inspect exactly the first message before handing off to `_attachEvents` for everything after.
+  2. While fixing #1, found the non-hello branch never fired `onPeerJoined` — meaning in a 3+ member room, a non-anchor member would never learn about (and never spawn an avatar for) a peer who connected directly to it rather than to the anchor. A 2-person room can't exercise this path, which is why it survived the original design; Task 6's manual verification now includes a third tab specifically to catch it.
