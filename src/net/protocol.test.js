@@ -1,0 +1,62 @@
+import { describe, it, expect } from "vitest";
+import { MSG, clampBrush, clampMotion } from "./protocol.js";
+
+describe("MSG", () => {
+    it("has one string constant per message type", () => {
+        expect(MSG.HELLO).toBe("hello");
+        expect(MSG.BYE).toBe("bye");
+        expect(MSG.MOTION).toBe("motion");
+        expect(MSG.BRUSH).toBe("brush");
+        expect(MSG.SPELL).toBe("spell");
+    });
+});
+
+describe("clampBrush", () => {
+    it("passes through an already-valid brush call", () => {
+        const args = [10, -4, 0.3, 0.2, 0.1, 0.9, 0, 1.2, 1.7, 0.85];
+        expect(clampBrush(args)).toEqual(args);
+    });
+
+    it("clamps radius, berm, compression, ice, elongation and edge to safe ranges", () => {
+        const args = [0, 0, 999, -5, -5, 5, 5, 0, 999, -5];
+        const out = clampBrush(args);
+        expect(out[2]).toBe(5);    // radius clamped to max 5
+        expect(out[3]).toBeGreaterThanOrEqual(-3); // depth clamped to [-3, 3]
+        expect(out[4]).toBe(0);    // berm clamped to [0, 3], negative -> 0
+        expect(out[5]).toBe(1);    // compression clamped to [0, 1]
+        expect(out[6]).toBe(1);    // ice clamped to [0, 1]
+        expect(out[8]).toBe(4);    // elongation clamped to [0.3, 4]
+        expect(out[9]).toBe(0);    // edge clamped to [0, 1]
+    });
+
+    it("rejects a non-finite or too-short payload by returning null", () => {
+        expect(clampBrush([1, 2, NaN, 4, 5, 6, 7, 8, 9, 10])).toBeNull();
+        expect(clampBrush([1, 2, 3])).toBeNull();
+        expect(clampBrush("not an array")).toBeNull();
+    });
+});
+
+describe("clampMotion", () => {
+    const valid = {
+        x: 12, y: 3, z: -8, vx: 1, vz: -2, ax: 0, az: 5,
+        facing: 1.2, surf: 0.5, lean: -0.3, carve: 0.2,
+        gaitPhase: 0.75, stepping: true, speed: 4.1, cast: 0.8,
+        cax: 0, cay: 0, caz: 1,
+    };
+
+    it("passes through an already-valid state", () => {
+        expect(clampMotion(valid)).toEqual(valid);
+    });
+
+    it("clamps 0..1 fields and wraps gaitPhase into [0, 1)", () => {
+        const out = clampMotion({ ...valid, surf: 4, cast: -2, gaitPhase: 1.75 });
+        expect(out.surf).toBe(1);
+        expect(out.cast).toBe(0);
+        expect(out.gaitPhase).toBeCloseTo(0.75, 5);
+    });
+
+    it("returns null for a malformed payload", () => {
+        expect(clampMotion({ ...valid, x: "nope" })).toBeNull();
+        expect(clampMotion(null)).toBeNull();
+    });
+});
