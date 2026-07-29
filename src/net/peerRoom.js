@@ -188,11 +188,21 @@ export class PeerRoom {
                 }
                 // Not a hello — this is a fellow mesh member connecting
                 // directly (see `_connectToPeer`), and `msg` is its first
-                // real event. Wire ongoing handling, then deliver this one.
-                if (!this._conns.has(conn.peer)) {
-                    this._conns.set(conn.peer, { events: conn, state: null });
-                }
+                // real event. `_connectToPeer` fires `onPeerJoined` on the
+                // *initiating* side; this is the receiving side, and without
+                // firing it here too, any room with 3+ members would leave
+                // non-anchor members silently blind to new joiners who
+                // connect to them but aren't the anchor or the initiator —
+                // the anchor and the joiner itself would both know, but a
+                // third member would never spawn that joiner's avatar. A
+                // 2-person room never exercises this path (the only "join"
+                // in a 2-person room is the anchor <-> joiner pair, both of
+                // which already fire onPeerJoined elsewhere), which is why
+                // this needs a 3-tab test, not a 2-tab one, to catch.
+                const isNewPeer = !this._conns.has(conn.peer);
+                if (isNewPeer) this._conns.set(conn.peer, { events: conn, state: null });
                 this._attachEvents(conn.peer, conn);
+                if (isNewPeer && this.onPeerJoined) this.onPeerJoined(conn.peer);
                 if (this.onEvent) this.onEvent(conn.peer, msg.type, msg.payload);
             });
         });
