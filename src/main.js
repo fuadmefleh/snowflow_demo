@@ -53,6 +53,10 @@ async function enterGame(room) {
     /** Cleanup callbacks for everything this call registers outside its own scope-local objects. */
     const cleanups = [];
     const mySessionGen = ++sessionGen;
+    // Flush anything latched while the lobby had focus (e.g. digits typed into a
+    // room-code field, which are also live spell-cast keys). Must stay above
+    // `initInput(...)` below — `resetInput()` nulls `onToggleOverlay`.
+    resetInput();
 
     loading.reset();
 
