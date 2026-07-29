@@ -1433,7 +1433,6 @@ class RemotePlayer {
         /** @type {{recvTime:number, snap:object}[]} */
         this._buffer = [];
         this._lastRecv = performance.now() / 1000;
-        this._needSettle = true;
     }
 
     applyMotion(snapshot) {
@@ -1503,15 +1502,12 @@ class RemotePlayer {
         this.fakeRig._refresh();
         this.ctx.time += dt;
 
-        this.character.figure.update(dt, this.controller);
-        if (this._needSettle) {
-            // Character constructor already built the panels; drop them onto
-            // the pose directly rather than letting them fall from bind space.
-            this.character._settleCloth();
-            this._needSettle = false;
-        }
-        this.character.solver.update(dt, this.character.figure, this.controller);
-        this.character._uploadTransforms();
+        // `Character.update(dt)` already does exactly the sequence a remote
+        // avatar needs — pose the figure, settle cloth on first frame, solve
+        // cloth, upload the transform texture — reading `this.controller`,
+        // which for this instance is the shadow controller just written
+        // above. No need to re-implement any of that here.
+        this.character.update(dt);
 
         for (let i = 0; i < this.spells.length; i++) this.spells[i].update(dt);
     }
@@ -1923,3 +1919,4 @@ git commit -m "Add ?peers=N dev flag to auto-open multiple local windows"
 - **Placeholder scan:** the `contact_deform_override: { ... }` block in Task 9 Step 2 is intentionally a *removal marker*, not left-behind code — the step explicitly instructs deleting it; flagging this here in case a fresh implementer skims past the instruction to delete it.
 - **Type consistency:** the motion-snapshot field names (`x,y,z,vx,vz,ax,az,facing,surf,lean,carve,gaitPhase,stepping,speed,cast,cax,cay,caz`) are identical across `protocol.js` (Task 1), `interp.js` (Task 3), `sync.js`'s `maybeSendMotion` (Task 7), and `remotePlayers.js`'s `applyMotion`/`_interpolate` (Task 8) — verified consistent.
 - **Scope:** this is one cohesive subsystem (per the approved spec) rather than independent subsystems, so it stays a single plan; task boundaries were drawn at "reviewer could approve/reject independently" points (each new module, each existing-file touch, the final wiring, and the two small UX additions).
+- **Pre-execution scan (2026-07-29):** re-read Task 8 before dispatch and found `RemotePlayer.update()` manually re-implementing `Character.update()`'s body (figure pose, cloth settle, solver, transform upload) instead of just calling it — pure duplication a task reviewer would flag. Fixed in the plan directly: `update()` now calls `this.character.update(dt)`, and the now-redundant `this._needSettle` field was removed. No other cross-task conflicts or plan/rubric contradictions found.
