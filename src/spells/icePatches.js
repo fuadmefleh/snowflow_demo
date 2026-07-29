@@ -39,7 +39,12 @@ export class IcePatches {
             const d = Math.hypot(x - this.x[i], z - this.z[i]);
             const edge = Math.max(this.radius[i] * 0.25, 0.05);
             const t = 1 - Math.min(1, Math.max(0, (d - (this.radius[i] - edge)) / edge));
-            if (t > w) w = t;
+            // Fade the physical footing in step with the GPU-side visual fade
+            // (`1 - age/life` in Ocean.update()'s icePatchData upload), so a
+            // patch never goes invisible while still standing solid underfoot.
+            const ageFalloff = 1 - this.age[i] / this.life[i];
+            const wi = t * ageFalloff;
+            if (wi > w) w = wi;
         }
         return w;
     }
