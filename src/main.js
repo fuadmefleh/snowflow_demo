@@ -42,6 +42,17 @@ import * as loading from "./core/loading.js";
 const _vel = new Vector3();
 
 async function boot() {
+    // Dev convenience: `?peers=N` auto-opens N-1 more windows to this same
+    // page for fast multiplayer iteration without juggling windows by hand.
+    // `autoopened=1` on the opened windows prevents them from opening more.
+    const params = new URLSearchParams(location.search);
+    const peerCount = parseInt(params.get("peers") || "1", 10);
+    if (peerCount > 1 && !params.has("autoopened")) {
+        for (let i = 1; i < peerCount; i++) {
+            window.open(location.pathname + "?autoopened=1", "_blank");
+        }
+    }
+
     const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById("view"));
 
     if (!navigator.gpu) {
