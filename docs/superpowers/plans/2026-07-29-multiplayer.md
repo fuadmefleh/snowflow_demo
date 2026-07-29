@@ -1658,6 +1658,12 @@ class RemotePlayer {
             c.gaitPhase = snap.gaitPhase;
             c.stepping = snap.stepping;
             c.speed = snap.speed;
+            // Not carried over the wire (protocol.js's MOTION_FIELDS has no
+            // speed01) — derived the same way CharacterController itself
+            // derives it (controller.js's SURF_MAX = 19.5), since
+            // figure.js reads ch.speed01 directly for surf pitch/crouch and
+            // a permanently-zero value flattens a remote player's surf pose.
+            c.speed01 = Math.min(1, Math.max(0, snap.speed / 19.5));
             c.cast = snap.cast;
             c.castAimX = snap.cax;
             c.castAimY = snap.cay;
