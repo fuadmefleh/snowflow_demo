@@ -55,7 +55,7 @@ const CHAR_CASCADES = 2;
  * lighter stops reading as a silhouette against the field, which is the one
  * thing the figure has to do at fifteen metres.
  */
-const PALETTE = [
+export const PALETTE = [
     // rgb, roughness
     [0.030, 0.048, 0.125, 0.80], // 0 robe, deep indigo
     [0.075, 0.105, 0.185, 0.74], // 1 mantle, blue-grey
@@ -76,7 +76,7 @@ const PALETTE = [
  * point where the albedo stops mattering. Heavy wool is close to opaque; only
  * the thin under-layer gets a real value.
  */
-const PARAMS = [
+export const PARAMS = [
     [0.22, 0.55, 0.05, 1.00],
     [0.28, 0.45, 0.07, 0.90],
     [0.35, 0.30, 0.22, 1.10],
