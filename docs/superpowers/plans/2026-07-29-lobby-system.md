@@ -1817,6 +1817,33 @@ git add src/core/input.js src/main.js src/ui/lobby.js src/core/loading.js index.
 git commit -m "Fix stray input bleed, stale net-note, missing offline lobby state, and settings desync on room re-entry"
 ```
 
+### Fix round 4: `resetInput()` was called at the wrong end of the lifecycle
+
+The re-review of round 3 found that Step 13's fix, though implemented exactly as written, doesn't close the failure mode it describes: `resetInput()` runs at *leave* time (inside `teardownCurrentSession`), but the stray keypress that causes the bug happens *after* that — while the lobby is showing, e.g. while typing a room code (codes use `2`-`9`, all live spell-cast digits). Nothing clears `spellPressed` between that keypress and the next session's first frame, since `endFrame()` only runs inside a live render loop and `initInput`'s second-call-onward early return (Task 2) clears nothing.
+
+The teardown call still has independent value — it nulls `onToggleOverlay` so F1 in the lobby can't reach a disposed `Overlay` — so it stays. The missing half is a second call, at the *start* of `enterGame`, flushing out anything the player did while the lobby had focus.
+
+- [ ] **Step 19: Also reset input at the start of `enterGame`, before `initInput` re-arms the overlay hook**
+
+In `src/main.js`, add a `resetInput()` call near the top of `enterGame`, right after capturing `mySessionGen` and before `loading.reset()`:
+
+```js
+    const cleanups = [];
+    const mySessionGen = ++sessionGen;
+    resetInput();
+
+    loading.reset();
+```
+
+**Placement matters and is easy to get backwards:** this call must land *before* `initInput(canvas, { onToggleOverlay: () => overlay.toggle() })` (further down the same function, where it already exists from Task 5's original Step 6) — `resetInput()` nulls `onToggleOverlay`, and if it ran after `initInput` had already set it for this session, it would immediately break F1 for the session that's just starting. Since `resetInput()` is being added near the very top of the function and `initInput(...)` stays where it already is (after the scene/character/spell systems are built), this ordering falls out naturally — just don't move either call.
+
+Run: `npm run build`, `npx vitest run` (still 49/49). Re-trace: confirm the new call sits before `initInput(...)`'s call site later in the same function, and manually walk the repro — leave a room, "press" `Digit3` conceptually (i.e. confirm `input.spellPressed` would be 3 at that point), enter a new room, and confirm `resetInput()` on this path zeroes it before `spells.update()` ever runs on the new session's first frame.
+
+```bash
+git add src/main.js
+git commit -m "Also reset input at enterGame start -- the stray keypress happens while the lobby is showing, after teardown's own reset already ran"
+```
+
 ---
 
 ## Self-Review Notes
@@ -1841,3 +1868,4 @@ git commit -m "Fix stray input bleed, stale net-note, missing offline lobby stat
   6. **(Minor, bundled in)** Neither of `enterGame`'s two early-failure paths disposed the `room` they were handed — for a freshly created private room, that left its anchor id claimed on the public broker, reachable by strangers, for as long as a now-dead tab stayed open. Both paths now dispose it.
   - **Explicitly not escalated, after forming an independent view (not just accepting the ledger's deferral):** the reviewer specifically re-examined "`joinPrivateRoom`'s user-typed code is unvalidated before use as a connection target" (deferred since Task 1) and concluded it's genuinely fine, not merely tolerated — the `snowflow-priv-` prefix is unconditionally applied so there's no namespace escape, and every downstream consumer already validates untrusted shapes (the anchor's `members` array, all `onEvent`/`onState` payloads). Left as-is.
   - **Still deferred, unchanged:** the WebGPU engine dispose/recreate-on-second-entry risk remains the single largest unvalidated surface in this whole plan — explicitly named by the final reviewer as "the single most likely thing to actually be broken" the first time a real person tries a second room entry in a real browser. No implementer or reviewer in this plan has ever run any of this code in a browser.
+- **Fix round 4 (2026-07-29):** re-reviewing round 3, the re-reviewer found finding #1's fix (`resetInput()`) was implemented exactly as specified but specified at the wrong point in the lifecycle — it ran at *leave* time, but the failure mode it describes (a stray digit keypress, e.g. while typing a room code) happens *after* leaving, while the lobby is showing. A controller-authored planning mistake, not an implementer error: the fix needed a second call site (at the *start* of `enterGame`, before `initInput` re-arms `onToggleOverlay`), not a relocation of the first. See Step 19.
