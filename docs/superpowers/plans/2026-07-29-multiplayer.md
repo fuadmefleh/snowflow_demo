@@ -884,6 +884,21 @@ export class PeerRoom {
         this.roomId = null;
         /** @type {Map<string, {events: any, state: any}>} */
         this._conns = new Map();
+        /**
+         * Peer ids `onPeerJoined` has already fired for.
+         *
+         * Deliberately separate from `_conns` — `_conns` gets an entry the
+         * moment *either* the events or the state connection for a peer
+         * exists, and those two connections race (a fellow member's state
+         * channel typically finishes connecting well before their first
+         * real *event* message arrives, since events are gameplay-driven and
+         * state is opened unconditionally and immediately). Keying
+         * "have we announced this peer" off `_conns.has(...)` meant the
+         * state channel would silently win that race and `onPeerJoined`
+         * would never fire. This set is the one source of truth for that
+         * question instead.
+         */
+        this._joinedPeers = new Set();
 
         this.onPeerJoined = null;
         this.onPeerLeft = null;
@@ -994,7 +1009,7 @@ export class PeerRoom {
         this._conns.set(anchorId, { events: anchorEvents, state: null });
         this._attachEvents(anchorId, anchorEvents);
         this._openStateChannel(anchorId);
-        if (this.onPeerJoined) this.onPeerJoined(anchorId);
+        this._announceJoin(anchorId);
 
         // Connect to every other member the anchor told us about.
         for (const memberId of helloResult.members) {
@@ -1002,6 +1017,22 @@ export class PeerRoom {
             this._connectToPeer(memberId);
         }
         return "joined";
+    }
+
+    /**
+     * Fire `onPeerJoined` for `peerId` exactly once, ever.
+     *
+     * The three places a peer can first become known — the anchor's hello
+     * handshake, a direct incoming mesh connection, and this side initiating
+     * a connection via `_connectToPeer` — all funnel through here instead of
+     * each keeping (and getting wrong) their own "have I seen this peer"
+     * check. See the `_joinedPeers` field comment in the constructor for why
+     * `_conns.has(peerId)` is not a safe substitute for that check.
+     */
+    _announceJoin(peerId) {
+        if (this._joinedPeers.has(peerId)) return;
+        this._joinedPeers.add(peerId);
+        if (this.onPeerJoined) this.onPeerJoined(peerId);
     }
 
     /** Anchor-side: react to incoming connections (both roles use this). */
@@ -1036,26 +1067,24 @@ export class PeerRoom {
                     this._conns.set(conn.peer, { events: conn, state: null });
                     this._attachEvents(conn.peer, conn);
                     this._openStateChannel(conn.peer);
-                    if (this.onPeerJoined) this.onPeerJoined(conn.peer);
+                    this._announceJoin(conn.peer);
                     return;
                 }
                 // Not a hello — this is a fellow mesh member connecting
-                // directly (see `_connectToPeer`), and `msg` is its first
-                // real event. `_connectToPeer` fires `onPeerJoined` on the
-                // *initiating* side; this is the receiving side, and without
-                // firing it here too, any room with 3+ members would leave
-                // non-anchor members silently blind to new joiners who
-                // connect to them but aren't the anchor or the initiator —
-                // the anchor and the joiner itself would both know, but a
-                // third member would never spawn that joiner's avatar. A
-                // 2-person room never exercises this path (the only "join"
-                // in a 2-person room is the anchor <-> joiner pair, both of
-                // which already fire onPeerJoined elsewhere), which is why
-                // this needs a 3-tab test, not a 2-tab one, to catch.
-                const isNewPeer = !this._conns.has(conn.peer);
-                if (isNewPeer) this._conns.set(conn.peer, { events: conn, state: null });
+                // directly (see `_connectToPeer`). `_connectToPeer` calls
+                // `_announceJoin` on the *initiating* side; this is the
+                // receiving side, and without announcing here too, any room
+                // with 3+ members would leave non-anchor members silently
+                // blind to new joiners who connect to them but aren't the
+                // anchor or the initiator. A 2-person room never exercises
+                // this path (its only "join" is the anchor <-> joiner pair,
+                // already announced elsewhere), which is why this needs a
+                // 3-tab test, not a 2-tab one, to catch.
+                if (!this._conns.has(conn.peer)) {
+                    this._conns.set(conn.peer, { events: conn, state: null });
+                }
                 this._attachEvents(conn.peer, conn);
-                if (isNewPeer && this.onPeerJoined) this.onPeerJoined(conn.peer);
+                this._announceJoin(conn.peer);
                 if (this.onEvent) this.onEvent(conn.peer, msg.type, msg.payload);
             });
         });
@@ -1068,7 +1097,7 @@ export class PeerRoom {
             this._conns.set(peerId, { events, state: this._conns.get(peerId)?.state || null });
             this._attachEvents(peerId, events);
             this._openStateChannel(peerId);
-            if (this.onPeerJoined) this.onPeerJoined(peerId);
+            this._announceJoin(peerId);
         });
     }
 
@@ -1955,3 +1984,4 @@ git commit -m "Add ?peers=N dev flag to auto-open multiple local windows"
 - **Mid-execution fixes during Task 6 (2026-07-29):** the Task 6 implementer's careful manual trace (no live browser available to test against) surfaced two real bugs in this plan's own `_wireIncoming()` reference code, both fixed directly in the plan and then applied to the implementation:
   1. `_wireIncoming` registered its own `data`/`close` listeners on every incoming "events" connection AND called `_attachEvents` (which registers its own) from inside the hello branch — double-registration meant `onEvent` fired twice for every message from a directly-joined member. Fixed by switching to `conn.once("data", ...)` to inspect exactly the first message before handing off to `_attachEvents` for everything after.
   2. While fixing #1, found the non-hello branch never fired `onPeerJoined` — meaning in a 3+ member room, a non-anchor member would never learn about (and never spawn an avatar for) a peer who connected directly to it rather than to the anchor. A 2-person room can't exercise this path, which is why it survived the original design; Task 6's manual verification now includes a third tab specifically to catch it.
+  3. The task reviewer then caught a subtler problem with fix #2's own `isNewPeer = !this._conns.has(conn.peer)` check: `_conns` also gets populated by the *separate*, unconditional "state" connection handler, which typically completes (racing ahead of the gameplay-driven first "events" message) before `isNewPeer` is ever evaluated — so the announcement this fix was supposed to guarantee would, in practice, almost never fire. Fixed by tracking "have we announced this peer" in its own `_joinedPeers` Set, decoupled from `_conns`'s connection-object bookkeeping entirely, via a shared `_announceJoin(peerId)` helper used at all three join sites (hello, direct mesh connection, and `_connectToPeer`'s own initiating side).
