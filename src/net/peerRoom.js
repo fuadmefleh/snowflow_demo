@@ -153,7 +153,7 @@ export class PeerRoom {
         if (helloResult.type === "full") return "full";
         if (helloResult.type !== "welcome") return "unreachable";
 
-        this._conns.set(anchorId, { events: anchorEvents, state: null });
+        this._setConn(anchorId, "events", anchorEvents);
         this._attachEvents(anchorId, anchorEvents);
         this._openStateChannel(anchorId);
         this._announceJoin(anchorId);
@@ -182,13 +182,29 @@ export class PeerRoom {
         if (this.onPeerJoined) this.onPeerJoined(peerId);
     }
 
+    /**
+     * Merge one half (`"events"` or `"state"`) of a peer's connection pair
+     * into `_conns`, preserving whichever half is already tracked.
+     *
+     * The events and state connections for one peer are set up at different
+     * times, by different code paths, and race against each other — a naive
+     * `this._conns.set(peerId, {events, state: null})` from whichever side
+     * runs second silently wipes out the half the other side already
+     * recorded. That exact bug shipped twice here (once overwriting, once
+     * skipping-if-already-present) before landing on "always merge" as the
+     * one safe pattern — every write to `_conns` goes through this method.
+     */
+    _setConn(peerId, kind, conn) {
+        const existing = this._conns.get(peerId) || { events: null, state: null };
+        existing[kind] = conn;
+        this._conns.set(peerId, existing);
+    }
+
     /** Anchor-side: react to incoming connections (both roles use this). */
     _wireIncoming() {
         this.peer.on("connection", (conn) => {
             if (conn.label === "state") {
-                const existing = this._conns.get(conn.peer) || { events: null, state: null };
-                existing.state = conn;
-                this._conns.set(conn.peer, existing);
+                this._setConn(conn.peer, "state", conn);
                 conn.on("data", (msg) => {
                     if (this.onState) this.onState(conn.peer, msg);
                 });
@@ -211,7 +227,7 @@ export class PeerRoom {
                     }
                     const members = Array.from(this._conns.keys());
                     conn.send({ type: "welcome", members });
-                    this._conns.set(conn.peer, { events: conn, state: null });
+                    this._setConn(conn.peer, "events", conn);
                     this._attachEvents(conn.peer, conn);
                     this._openStateChannel(conn.peer);
                     this._announceJoin(conn.peer);
@@ -230,9 +246,15 @@ export class PeerRoom {
                 // in a 2-person room is the anchor <-> joiner pair, both of
                 // which already fire onPeerJoined elsewhere), which is why
                 // this needs a 3-tab test, not a 2-tab one, to catch.
-                if (!this._conns.has(conn.peer)) {
-                    this._conns.set(conn.peer, { events: conn, state: null });
-                }
+                // `_setConn` (not a plain `_conns.set`) matters here for a
+                // second reason: if this peer's state connection already
+                // raced ahead and populated `_conns.get(conn.peer).state`,
+                // a skip-if-already-present guard would leave `events`
+                // permanently `null` — silently breaking `broadcastEvent`/
+                // `sendEvent` *to* this peer, even though messages *from*
+                // them keep working. `_setConn` merges instead of skipping,
+                // so this can't happen.
+                this._setConn(conn.peer, "events", conn);
                 this._attachEvents(conn.peer, conn);
                 this._announceJoin(conn.peer);
                 if (this.onEvent) this.onEvent(conn.peer, msg.type, msg.payload);
@@ -244,7 +266,7 @@ export class PeerRoom {
     _connectToPeer(peerId) {
         const events = this.peer.connect(peerId, { reliable: true, label: "events" });
         events.once("open", () => {
-            this._conns.set(peerId, { events, state: this._conns.get(peerId)?.state || null });
+            this._setConn(peerId, "events", events);
             this._attachEvents(peerId, events);
             this._openStateChannel(peerId);
             this._announceJoin(peerId);
@@ -260,9 +282,7 @@ export class PeerRoom {
         state.on("data", (msg) => {
             if (this.onState) this.onState(peerId, msg);
         });
-        const entry = this._conns.get(peerId) || { events: null, state: null };
-        entry.state = state;
-        this._conns.set(peerId, entry);
+        this._setConn(peerId, "state", state);
     }
 
     _attachEvents(peerId, conn) {
