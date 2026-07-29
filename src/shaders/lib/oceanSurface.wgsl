@@ -4,7 +4,11 @@
 // CPU-shared part; the horizontal choppiness displacement in `oceanSample`
 // below is a further, purely visual step the CPU side never needs.
 
-const OCEAN_BASE_WAVELENGTH: f32 = 38.0;
+// Shallow-shoal chop, not open-ocean swell — see the matching comment in
+// oceanField.js. Keep both numerically identical to that file's
+// BASE_WAVELENGTH / BASE_AMPLITUDE.
+const OCEAN_BASE_WAVELENGTH: f32 = 10.0;
+const OCEAN_BASE_AMPLITUDE: f32 = 0.05;
 const OCEAN_TWO_PI: f32 = 6.28318530718;
 
 struct OceanSample {
@@ -21,7 +25,7 @@ fn oceanWaveHeight(x: f32, z: f32, t: f32, windAngle: f32, ampScale: f32, speedS
         let ang = windAngle + 0.0;
         let dirX = sin(ang); let dirZ = cos(ang);
         let k = OCEAN_TWO_PI / (OCEAN_BASE_WAVELENGTH * 1.00);
-        let amp = 0.9 * 1.00 * ampScale;
+        let amp = OCEAN_BASE_AMPLITUDE * 1.00 * ampScale;
         let omega = k * 1.00 * speedScale;
         h += amp * sin(k * (dirX * x + dirZ * z) + omega * t + 0.0);
     }
@@ -29,7 +33,7 @@ fn oceanWaveHeight(x: f32, z: f32, t: f32, windAngle: f32, ampScale: f32, speedS
         let ang = windAngle + 0.5934119; // 34 degrees
         let dirX = sin(ang); let dirZ = cos(ang);
         let k = OCEAN_TWO_PI / (OCEAN_BASE_WAVELENGTH * 0.62);
-        let amp = 0.9 * 0.55 * ampScale;
+        let amp = OCEAN_BASE_AMPLITUDE * 0.55 * ampScale;
         let omega = k * 1.30 * speedScale;
         h += amp * sin(k * (dirX * x + dirZ * z) + omega * t + 1.7);
     }
@@ -37,7 +41,7 @@ fn oceanWaveHeight(x: f32, z: f32, t: f32, windAngle: f32, ampScale: f32, speedS
         let ang = windAngle - 0.4712389; // 27 degrees
         let dirX = sin(ang); let dirZ = cos(ang);
         let k = OCEAN_TWO_PI / (OCEAN_BASE_WAVELENGTH * 0.35);
-        let amp = 0.9 * 0.30 * ampScale;
+        let amp = OCEAN_BASE_AMPLITUDE * 0.30 * ampScale;
         let omega = k * 1.70 * speedScale;
         h += amp * sin(k * (dirX * x + dirZ * z) + omega * t + 3.1);
     }
@@ -45,7 +49,7 @@ fn oceanWaveHeight(x: f32, z: f32, t: f32, windAngle: f32, ampScale: f32, speedS
         let ang = windAngle + 1.0646508; // 61 degrees
         let dirX = sin(ang); let dirZ = cos(ang);
         let k = OCEAN_TWO_PI / (OCEAN_BASE_WAVELENGTH * 0.18);
-        let amp = 0.9 * 0.15 * ampScale;
+        let amp = OCEAN_BASE_AMPLITUDE * 0.15 * ampScale;
         let omega = k * 2.30 * speedScale;
         h += amp * sin(k * (dirX * x + dirZ * z) + omega * t + 4.6);
     }
@@ -93,7 +97,7 @@ fn oceanSample(x: f32, z: f32, t: f32, windAngle: f32, ampScale: f32, speedScale
         let ang = windAngle + 0.0;
         let dirX = sin(ang); let dirZ = cos(ang);
         let k = OCEAN_TWO_PI / (OCEAN_BASE_WAVELENGTH * 1.00);
-        let amp = 0.9 * 1.00 * ampScale;
+        let amp = OCEAN_BASE_AMPLITUDE * 1.00 * ampScale;
         let omega = k * 1.00 * speedScale;
         let phase = k * (dirX * x + dirZ * z) + omega * t + 0.0;
         h += amp * sin(phase);
@@ -105,7 +109,7 @@ fn oceanSample(x: f32, z: f32, t: f32, windAngle: f32, ampScale: f32, speedScale
         let ang = windAngle + 0.5934119;
         let dirX = sin(ang); let dirZ = cos(ang);
         let k = OCEAN_TWO_PI / (OCEAN_BASE_WAVELENGTH * 0.62);
-        let amp = 0.9 * 0.55 * ampScale;
+        let amp = OCEAN_BASE_AMPLITUDE * 0.55 * ampScale;
         let omega = k * 1.30 * speedScale;
         let phase = k * (dirX * x + dirZ * z) + omega * t + 1.7;
         h += amp * sin(phase);
@@ -117,7 +121,7 @@ fn oceanSample(x: f32, z: f32, t: f32, windAngle: f32, ampScale: f32, speedScale
         let ang = windAngle - 0.4712389;
         let dirX = sin(ang); let dirZ = cos(ang);
         let k = OCEAN_TWO_PI / (OCEAN_BASE_WAVELENGTH * 0.35);
-        let amp = 0.9 * 0.30 * ampScale;
+        let amp = OCEAN_BASE_AMPLITUDE * 0.30 * ampScale;
         let omega = k * 1.70 * speedScale;
         let phase = k * (dirX * x + dirZ * z) + omega * t + 3.1;
         h += amp * sin(phase);
@@ -129,7 +133,7 @@ fn oceanSample(x: f32, z: f32, t: f32, windAngle: f32, ampScale: f32, speedScale
         let ang = windAngle + 1.0646508;
         let dirX = sin(ang); let dirZ = cos(ang);
         let k = OCEAN_TWO_PI / (OCEAN_BASE_WAVELENGTH * 0.18);
-        let amp = 0.9 * 0.15 * ampScale;
+        let amp = OCEAN_BASE_AMPLITUDE * 0.15 * ampScale;
         let omega = k * 2.30 * speedScale;
         let phase = k * (dirX * x + dirZ * z) + omega * t + 4.6;
         h += amp * sin(phase);

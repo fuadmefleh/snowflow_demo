@@ -1,9 +1,12 @@
-// Deep-water colour Fresnel-mixed against the sky, sun glitter reusing the
-// same `snowGlints` the land maps use for ice/mica sparkle, and a foam band
-// at wave crests and island shorelines. No seafloor mesh exists, so "looking
-// down into the water" resolves to a flat deep-water colour rather than a
-// true refracted seabed — the same simplification the crystal/wake shaders
-// make about the surfaces behind them.
+// A shallow shoal, not open ocean: what's underfoot reads as a sunlit
+// sand/snow bed seen through a thin, moving skin of water, Fresnel-mixed
+// against the sky, with sun glitter reusing the same `snowGlints` the land
+// maps use for ice/mica sparkle and a foam band at wave crests and island
+// shorelines. No seafloor mesh exists, so the floor is a procedural colour
+// blended in through a small fixed "apparent depth" via Beer-Lambert
+// absorption, rather than a true refracted seabed — the same simplification
+// the crystal/wake shaders make about the surfaces behind them, aimed at a
+// much shallower number than open water would use.
 
 #include<snowNoise>
 #include<snowShading>
@@ -114,16 +117,42 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     var rockColor = rockCol * INV_PI * sun * rockDiff * shadow;
     rockColor += rockCol * INV_PI * shIrradiance(N, uniforms.shR) * uniforms.ambientIntensity;
 
-    // ---- deep water ---------------------------------------------------------
-    let deepWater = vec3f(0.015, 0.09, 0.11);
+    // ---- shallow floor -------------------------------------------------------
+    // No seafloor mesh exists (see the file header), so "depth" here is a
+    // small, mostly-fixed number rather than a sampled bed height — this map
+    // is shallow everywhere by construction, not just close to an island.
+    // A slow noise gives it channels-and-flats variety instead of reading as
+    // a single uniform pool, and the last stretch before a shoreline shoals
+    // out further still, same as a real sandbar does.
+    let floorGrain = noise2(world.xz * 3.2) * 0.5 + 0.5;
+    let floorGrain2 = noise2(world.xz * 12.0) * 0.5 + 0.5;
+    let floorAlbedo = mix(vec3f(0.60, 0.51, 0.36), vec3f(0.76, 0.68, 0.50), floorGrain * floorGrain2);
+
+    // Ankle-deep, not knee-deep: the whole point of a shoal over an ocean.
+    // Even the "deepest" channel here is a wet-sand few centimetres, so the
+    // absorption below barely gets a chance to bite before the floor shows.
+    let depthNoise = noise2(world.xz * 0.008) * 0.5 + 0.5;
+    let shoreShallow = smoothstep(0.0, 10.0, bump);
+    let apparentDepth = mix(0.04, 0.16, depthNoise) * mix(1.0, 0.3, shoreShallow);
+    let waterAbsorb = vec3f(0.6, 0.20, 0.10); // per-metre; red goes first, as ever
+    let transmit = exp(-waterAbsorb * apparentDepth);
+
+    // Where the sand doesn't show through: the water's own colour, a pale
+    // lagoon teal rather than the near-black an open-ocean column resolves
+    // to — there is no basin here for it to go dark in.
+    let deepTint = vec3f(0.05, 0.16, 0.17);
+    let waterAlbedo = mix(deepTint, floorAlbedo, transmit);
+
     let diff = wrapDiffuse(NdotL, 0.35);
-    var waterColor = deepWater * INV_PI * sun * diff * shadow;
-    waterColor += deepWater * INV_PI * shIrradiance(N, uniforms.shR) * uniforms.ambientIntensity;
+    var waterColor = waterAlbedo * INV_PI * sun * diff * shadow;
+    waterColor += waterAlbedo * INV_PI * shIrradiance(N, uniforms.shR) * uniforms.ambientIntensity;
 
     // A little of the transmitted-light glow the ice/wake materials use, so
-    // the water isn't flat where the sun sits behind a wave crest.
+    // the water isn't flat where the sun sits behind a wave crest. Scaled by
+    // `transmit` so it only shows where the water is actually reading as
+    // water rather than as bare sand.
     let through = backScatter(N, L, V, 0.4, 2.0, 1.0);
-    waterColor += sun * INV_PI * vec3f(0.1, 0.5, 0.55) * through * mix(0.3, 1.0, shadow);
+    waterColor += sun * INV_PI * vec3f(0.1, 0.5, 0.55) * through * mix(0.3, 1.0, shadow) * transmit;
 
     let R = reflect(-V, N);
     let skyRefl = textureSampleLevel(skyLUT, skyLUTSampler, dirToLatLong(R), 0.0).rgb;
@@ -139,7 +168,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     }
 
     // ---- foam: wave crests and island shoreline -----------------------------
-    let crestFoam = smoothstep(0.55, 0.95, hx * hx + hz * hz);
+    // Thresholds retuned for the shoal's shorter, shallower chop — the
+    // steepness range a wave slope actually reaches here is a fraction of
+    // open-ocean swell's.
+    let crestFoam = smoothstep(0.0032, 0.0068, hx * hx + hz * hz);
     let shoreFoam = smoothstep(0.5, 3.0, bump) * (1.0 - smoothstep(3.0, 5.5, bump));
     let foam = clamp(crestFoam * 0.5 + shoreFoam, 0.0, 1.0);
     let foamCol = vec3f(0.85, 0.90, 0.92) * INV_PI * sun * wrapDiffuse(NdotL, 0.5) * shadow
@@ -161,7 +193,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         // snow-tuned subsurface tint — rather than `spellLighting`, which is
         // for snow (see the doc comment in lib/spellLights.wgsl).
         color += spellLightingSurface(
-            world, N, V, mix(rockCol, deepWater, land),
+            world, N, V, mix(rockCol, waterAlbedo, land),
             vec3f(0.02), 0.05, 0.35,
             uniforms.spellLightPos, uniforms.spellLightCol, uniforms.spellLightCount
         );
