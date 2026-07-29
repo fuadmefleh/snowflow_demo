@@ -16,6 +16,9 @@ dist/
 .DS_Store
 Thumbs.db
 
+# subagent-driven-development scratch workspace
+.superpowers/
+
 # the repo is source only — no binaries, no captures
 *.png
 *.jpg
