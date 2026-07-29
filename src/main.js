@@ -53,6 +53,8 @@ async function enterGame(room) {
     /** Cleanup callbacks for everything this call registers outside its own scope-local objects. */
     const cleanups = [];
 
+    loading.reset();
+
     await loading.phase("creating device", 0.05);
 
     const engine = new WebGPUEngine(canvas, {
@@ -369,21 +371,22 @@ async function enterGame(room) {
     if (leaveBtn) leaveBtn.classList.add("show");
 
     currentSession = {
-        cleanups, engine, scene, room, remotePlayers,
+        cleanups, engine, scene, room, remotePlayers, overlay,
         stopRenderLoop: () => engine.stopRenderLoop(),
     };
 }
 
-/** @type {{cleanups: (() => void)[], engine: any, scene: any, room: PeerRoom, remotePlayers: RemotePlayerManager, stopRenderLoop: () => void}|null} */
+/** @type {{cleanups: (() => void)[], engine: any, scene: any, room: PeerRoom, remotePlayers: RemotePlayerManager, overlay: Overlay, stopRenderLoop: () => void}|null} */
 let currentSession = null;
 
 /** Tear down everything the current `enterGame()` call created. Safe to call when nothing is active. */
 function teardownCurrentSession() {
     if (!currentSession) return;
-    const { cleanups, engine, scene, room, remotePlayers, stopRenderLoop } = currentSession;
+    const { cleanups, engine, scene, room, remotePlayers, overlay, stopRenderLoop } = currentSession;
     stopRenderLoop();
     for (const fn of cleanups) fn();
     if (document.pointerLockElement) document.exitPointerLock();
+    overlay.dispose();
     remotePlayers.dispose();
     room.dispose();
     scene.dispose();
@@ -393,6 +396,8 @@ function teardownCurrentSession() {
     if (leaveBtn) leaveBtn.classList.remove("show");
     const netNote = document.getElementById("net-note");
     if (netNote) netNote.classList.remove("show");
+    const hint = document.getElementById("hint");
+    if (hint) hint.classList.remove("show");
     currentSession = null;
 }
 
@@ -415,6 +420,7 @@ document.getElementById("leave-room")?.addEventListener("click", leaveToLobby);
 if (!navigator.gpu) {
     loading.fail("WebGPU is not available in this browser.");
 } else {
+    loading.hide();
     // Dev convenience: `?peers=N` auto-opens N-1 more windows to this same
     // page for fast multiplayer iteration, and auto-selects "Play Public"
     // in every window (including this one) so testing doesn't need N manual

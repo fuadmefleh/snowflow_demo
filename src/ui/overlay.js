@@ -105,6 +105,7 @@ export class Overlay {
         const style = document.createElement("style");
         style.textContent = CSS;
         document.head.appendChild(style);
+        this._styleEl = style;
 
         const el = document.createElement("div");
         el.id = "ov";
@@ -239,6 +240,12 @@ export class Overlay {
         this._graphAcc = 0;
         this._camAcc = 0;
         this._pose = "";
+    }
+
+    /** Remove every DOM node this instance created. No other cleanup is needed — confirmed via grep that this file registers no `window`/`document` listeners, timers, or rAF loops of its own; its per-frame `update()` is driven externally by the render loop, which already stops before this runs. */
+    dispose() {
+        this.el.remove();
+        this._styleEl.remove();
     }
 
     /**

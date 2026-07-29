@@ -63,6 +63,8 @@ export class PeerRoom {
          */
         this._joinedPeers = new Set();
 
+        this._disposed = false;
+
         this.onPeerJoined = null;
         this.onPeerLeft = null;
         this.onEvent = null;
@@ -80,6 +82,7 @@ export class PeerRoom {
     /** @returns {Promise<void>} resolves once bootstrapped; rejects Error("solo") on failure. */
     async connect() {
         for (let slot = 0; slot < this.maxSlots; slot++) {
+            if (this._disposed) throw new Error("solo");
             const roomId = this.roomPrefix + slot;
             const outcome = await this._tryAnchor(roomId);
             if (outcome === "anchored") {
@@ -123,6 +126,11 @@ export class PeerRoom {
                 resolve(err && err.type === "unavailable-id" ? "taken" : false);
             });
         });
+
+        if (this._disposed) {
+            peer.destroy();
+            return "unreachable";
+        }
 
         if (claimed === true) {
             this.peer = peer;
@@ -204,6 +212,7 @@ export class PeerRoom {
             peer.once("open", () => { clearTimeout(timer); resolve(true); });
             peer.once("error", () => { clearTimeout(timer); resolve(false); });
         });
+        if (this._disposed) { peer.destroy(); return "no-broker"; }
         if (!opened) { peer.destroy(); return "no-broker"; }
 
         this.peer = peer;
@@ -222,6 +231,7 @@ export class PeerRoom {
             anchorEvents.once("error", () => { clearTimeout(timer); resolve(null); });
         });
 
+        if (this._disposed) return "unreachable";
         if (!helloResult) return "unreachable";
         if (helloResult.type === "full") return "full";
         if (helloResult.type !== "welcome") return "unreachable";
@@ -425,6 +435,7 @@ export class PeerRoom {
     }
 
     dispose() {
+        this._disposed = true;
         for (const { events, state } of this._conns.values()) {
             events && events.close();
             state && state.close();

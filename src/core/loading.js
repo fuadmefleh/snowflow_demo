@@ -36,9 +36,28 @@ export async function done() {
     root?.classList.add("gone");
     hint?.classList.add("show");
     setTimeout(() => {
-        root?.remove();
         hint?.classList.remove("show");
     }, 6000);
+}
+
+/** Hide the boot screen immediately, no fade — used once, before the lobby is first shown. */
+export function hide() {
+    root?.classList.add("gone");
+}
+
+/**
+ * Reset the boot screen to a fresh 0% state and show it again. Called at the
+ * start of every `enterGame()` — including the first, redundantly with
+ * `hide()` having just run, which is harmless — so a second or third room
+ * entry gets a real progress sequence instead of either nothing (if `done()`
+ * had physically removed the element, the old behavior) or a bar stuck at
+ * 100% from the previous session (if it merely stayed in the DOM unreset).
+ */
+export function reset() {
+    progress = 0;
+    if (bar) bar.style.width = "0%";
+    if (label) label.textContent = "initialising";
+    root?.classList.remove("gone");
 }
 
 export function fail(message) {
