@@ -170,12 +170,33 @@
     }
 
     #hint.show { opacity: 1; }
+
+    /* ---------------------------------------------------------- net note */
+
+    #net-note {
+        position: fixed;
+        left: 50%;
+        bottom: 64px;
+        z-index: 50;
+        transform: translateX(-50%);
+        font-size: 10px;
+        letter-spacing: 0.24em;
+        text-transform: uppercase;
+        color: rgba(219, 230, 242, 0.42);
+        text-shadow: 0 1px 12px rgba(0, 0, 0, 0.8);
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 700ms ease;
+    }
+
+    #net-note.show { opacity: 1; }
 </style>
 </head>
 <body>
     <canvas id="view" tabindex="0"></canvas>
 
     <div id="hint">click to look &nbsp;·&nbsp; wasd to move &nbsp;·&nbsp; f1 for settings</div>
+    <div id="net-note"></div>
 
     <div id="boot">
         <div class="boot-inner">

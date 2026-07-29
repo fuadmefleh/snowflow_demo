@@ -226,11 +226,23 @@ async function boot() {
 
     // ------------------------------------------------------------ networking
     // Best-effort: no RTCPeerConnection, an unreachable broker, or every room
-    // slot full all fall back to solo play silently (see Task 10 for the UI note).
-    try {
-        await room.connect();
-    } catch {
-        // Solo.
+    // slot full all fall back to solo play, with a small transient note.
+    const netNote = document.getElementById("net-note");
+    const showNetNote = (text) => {
+        if (!netNote) return;
+        netNote.textContent = text;
+        netNote.classList.add("show");
+        setTimeout(() => netNote.classList.remove("show"), 4000);
+    };
+    if (!window.RTCPeerConnection) {
+        showNetNote("multiplayer unavailable in this browser · playing solo");
+    } else {
+        try {
+            await room.connect();
+        } catch (err) {
+            console.debug("[net] multiplayer unavailable:", err);
+            showNetNote("multiplayer unreachable · playing solo");
+        }
     }
 
     // ------------------------------------------------------------- run loop
