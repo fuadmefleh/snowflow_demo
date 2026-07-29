@@ -91,6 +91,8 @@ export class CameraRig {
         this.groundClearance = 1.35;
         /** Eased lift currently being applied to stay above the surface. */
         this.groundLift = 0;
+        /** Set by main.js each frame; skips the ground-push arm behavior while diving. */
+        this.diving = false;
 
         this._first = true;
     }
@@ -176,7 +178,7 @@ export class CameraRig {
         // The lift rises quickly and relaxes slowly: snapping down the instant a
         // crest passes under the arm reads as a jolt, while being slow to rise
         // means a frame or two actually inside the snow.
-        if (this.groundAt) {
+        if (this.groundAt && !this.diving) {
             // Worst case over the whole arm, not just the eye: a crest between
             // the player and the camera can fill the view while the eye itself
             // is legally above the snow.

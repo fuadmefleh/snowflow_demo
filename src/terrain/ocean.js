@@ -5,7 +5,7 @@
  * written against `Terrain` (the character controller, the camera rig's
  * ground probe) works against this unchanged.
  */
-import { Vector2, Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { Vector2, Vector3, Vector4 } from "@babylonjs/core/Maths/math.vector";
 import { ShaderMaterial } from "@babylonjs/core/Materials/shaderMaterial";
 import { ShaderLanguage } from "@babylonjs/core/Materials/shaderLanguage";
 import { buildClipmapMesh, BASE_SPACING, GRID_HALF_N } from "./clipmapMesh.js";
@@ -16,7 +16,7 @@ import { SPELL_LIGHT_UNIFORMS } from "../spells/spellLights.js";
 import { whenReady, bindMatrixArray } from "../core/gpuUtil.js";
 
 const _lod = new Vector2();
-const _splits = new Vector3();
+const _splits = new Vector4();
 
 export class Ocean {
     /**
@@ -175,7 +175,10 @@ export class Ocean {
         m.setArray4("shR", this.sky.sh);
 
         bindMatrixArray(m, "cascadeMatrices", this.shadows.matrixData);
-        _splits.set(this.shadows.splits[0], this.shadows.splits[1], this.shadows.splits[2]);
+        _splits.set(
+            this.shadows.splits[0], this.shadows.splits[1],
+            this.shadows.splits[2], this.shadows.splits[3]
+        );
         m.setVector4("cascadeSplits", _splits);
         m.setArray4("cascadeParams", this.shadows.paramData);
         m.setFloat("shadowTexel", this.shadows.texelSize);

@@ -12,6 +12,7 @@ import { WebGPUEngine } from "@babylonjs/core/Engines/webgpuEngine";
 import "@babylonjs/core/Engines/AbstractEngine/abstractEngine.timeQuery";
 import { Scene } from "@babylonjs/core/scene";
 import { Vector3, Color3, Color4 } from "@babylonjs/core/Maths/math";
+import { Scalar } from "@babylonjs/core/Maths/math.scalar";
 
 import { registerShaders } from "./shaders/registry.js";
 import { S, onChange } from "./core/settings.js";
@@ -340,6 +341,8 @@ async function boot() {
         if (contact) contact.update(dt);
         const tChar = performance.now();
 
+        rig.diving = character.diving;
+
         _vel.copyFrom(character.velocity);
         rig.update(dt, character.position, _vel, character.lean, character.speed01);
 
@@ -348,6 +351,11 @@ async function boot() {
         // before anything reads `scene.getTransformMatrix()` — which the depth
         // prepass and the beauty pass both do.
         post.update(dt, character.streak01, rig.distance);
+        if (isWater) {
+            const waveY = world.heightAt(rig.camera.position.x, rig.camera.position.z);
+            const camDepth = waveY - rig.camera.position.y;
+            post.setUnderwater(Scalar.Clamp(camDepth / 2.5, 0, 1));
+        }
         sky.update();
         sky.render(rig, time);
         shadows.update(rig.camera, sky.sunDir);
