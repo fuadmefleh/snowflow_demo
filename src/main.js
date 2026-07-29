@@ -26,6 +26,9 @@ import { SnowContact } from "./character/snowContact.js";
 import { SprayField } from "./vfx/particles.js";
 import { SurfWake } from "./vfx/surfWake.js";
 import { SpellSystem } from "./spells/spellSystem.js";
+import { PeerRoom } from "./net/peerRoom.js";
+import { NetSync } from "./net/sync.js";
+import { RemotePlayerManager } from "./net/remotePlayers.js";
 import { Overlay } from "./ui/overlay.js";
 import { Sky } from "./render/sky.js";
 import { ShadowSystem } from "./render/shadows.js";
@@ -136,8 +139,16 @@ async function boot() {
     // Airborne snow: footfall kick now, the surf plume and spell spray later.
     const spray = new SprayField(scene, terrain, sky, shadows);
 
-    // Feet and the surf groove write into the terrain state buffer through here.
-    const contact = new SnowContact(character, terrain.deform, figure.figure, spray);
+    // ---------------------------------------------------------- multiplayer
+    const room = new PeerRoom();
+    const net = new NetSync(room);
+    // Local writers relay through here instead of straight to terrain.deform,
+    // so every local brush (feet, wake, spells) reaches other peers uniformly.
+    const relayedDeform = net.wrapDeform(terrain.deform);
+
+    // Feet and the surf groove write into the terrain state buffer through
+    // here — via `relayedDeform`, so every local stamp also reaches peers.
+    const contact = new SnowContact(character, relayedDeform, figure.figure, spray);
 
     // The breaking wave, its bow crest and the plume it sheds.
     const wake = new SurfWake(scene, sky, shadows, character, spray, terrain);
@@ -150,12 +161,25 @@ async function boot() {
     const spells = new SpellSystem(
         scene, sky, shadows, terrain, character, figure.figure, rig, spray
     );
+    spells.ctx.deform = relayedDeform;
     // Every surface a spell can light.
     spells.addConsumers(
         terrain.material, figure.bodyMat, figure.clothMat,
         wake.material, spray.material
     );
     spells.registerPrepass(depthPass);
+
+    const remotePlayers = new RemotePlayerManager(
+        scene, terrain, sky, shadows, spray,
+        { water: spells.water, crystals: spells.crystals, lights: spells.lights },
+        4
+    );
+    spells.onCast = (key, params) => net.relaySpell(key, params);
+    net.onPeerJoined = (peerId, palette) => remotePlayers.spawn(peerId, palette);
+    net.onPeerLeft = (peerId) => remotePlayers.despawn(peerId);
+    net.onMotion = (peerId, snapshot) => remotePlayers.applyMotion(peerId, snapshot);
+    net.onBrush = (peerId, args) => terrain.deform.brush(...args);
+    net.onSpell = (peerId, key, params) => remotePlayers.applySpell(peerId, key, params);
 
     // The rig needs ground heights to keep the spring arm above the snow.
     rig.groundAt = (x, z) => terrain.heightAt(x, z);
@@ -200,6 +224,15 @@ async function boot() {
     // their render pipelines to exist. See `WaterBody.warmUp`.
     spells.finishWarmUp();
 
+    // ------------------------------------------------------------ networking
+    // Best-effort: no RTCPeerConnection, an unreachable broker, or every room
+    // slot full all fall back to solo play silently (see Task 10 for the UI note).
+    try {
+        await room.connect();
+    } catch {
+        // Solo.
+    }
+
     // ------------------------------------------------------------- run loop
     let prev = performance.now();
     let time = 0;
@@ -243,12 +276,15 @@ async function boot() {
         // cascade matrices; before the terrain, so the brushes every spell
         // writes are in the staging array when the simulation pass runs.
         spells.update(dt, rig.camera.position);
+        net.maybeSendMotion(dt, character);
+        remotePlayers.update(dt);
         const tSpells = performance.now();
         terrain.update(rig.camera.position, character.position, dt);
         const tTerrain = performance.now();
         // After the shadow refit, so the figure's uniforms carry this frame's
         // cascade matrices rather than last frame's.
         figure.sync(rig.camera.position);
+        remotePlayers.sync(rig.camera.position);
         // Before the spray: the wake decides where its own lip is, and the
         // grains it sheds have to be in the pool before the pool is uploaded.
         wake.update(dt, rig.camera.position);
@@ -288,6 +324,7 @@ async function boot() {
     globalThis.SNOWFLOW = {
         engine, scene, rig, character, figure, contact, spray, wake, spells,
         overlay, terrain, sky, shadows, post, depthPass,
+        room, net, remotePlayers,
         S, input, perfStats: stats,
     };
 }
