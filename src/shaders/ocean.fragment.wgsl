@@ -42,6 +42,7 @@ uniform aerialStrength: f32;
 uniform ambientIntensity: f32;
 uniform glintIntensity: f32;
 uniform glintGrazing: f32;
+uniform icePatchData: array<vec4f, 4>; // xyz = (x, z, radius), w = weight (0 = inactive)
 
 uniform time: f32;
 uniform windAngle: f32;
@@ -83,6 +84,17 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // lib/atmosphere.wgsl), so this is built as the complement of an
     // ascending edge rather than a descending one.
     let land = 1.0 - smoothstep(0.5, 3.0, bump); // 1 = open water, 0 = solid island
+
+    var iceWeight = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let p = uniforms.icePatchData[i];
+        if (p.w > 0.001) {
+            let d = distance(world.xz, p.xy);
+            let edge = max(p.z * 0.25, 0.05);
+            let t = clamp(1.0 - (d - (p.z - edge)) / edge, 0.0, 1.0);
+            iceWeight = max(iceWeight, t * p.w);
+        }
+    }
 
     let NdotL = dot(N, L);
     let NdotV = clamp(dot(N, V), 1e-4, 1.0);
@@ -133,6 +145,13 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     let foamCol = vec3f(0.85, 0.90, 0.92) * INV_PI * sun * wrapDiffuse(NdotL, 0.5) * shadow
                 + vec3f(0.85, 0.90, 0.92) * INV_PI * shIrradiance(N, uniforms.shR) * uniforms.ambientIntensity;
     waterColor = mix(waterColor, foamCol, foam);
+
+    // Right before the final land/water mix, fold ice in: bright, smooth,
+    // faintly blue — the land maps' refrozen-ice read, reused rather than
+    // reinvented.
+    let iceCol = vec3f(0.55, 0.68, 0.78) * INV_PI * sun * wrapDiffuse(NdotL, 0.2) * shadow
+               + vec3f(0.55, 0.68, 0.78) * INV_PI * shIrradiance(N, uniforms.shR) * uniforms.ambientIntensity;
+    waterColor = mix(waterColor, iceCol, iceWeight);
 
     var color = mix(rockColor, waterColor, land);
 

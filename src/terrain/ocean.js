@@ -10,6 +10,7 @@ import { ShaderMaterial } from "@babylonjs/core/Materials/shaderMaterial";
 import { ShaderLanguage } from "@babylonjs/core/Materials/shaderLanguage";
 import { buildClipmapMesh, BASE_SPACING, GRID_HALF_N } from "./clipmapMesh.js";
 import { OceanField } from "./oceanField.js";
+import { IcePatches } from "../spells/icePatches.js";
 import { S } from "../core/settings.js";
 import { CASCADE_COUNT } from "../render/shadows.js";
 import { SPELL_LIGHT_UNIFORMS } from "../spells/spellLights.js";
@@ -30,6 +31,7 @@ export class Ocean {
         this.shadows = shadows;
 
         this.field = new OceanField();
+        this.icePatches = new IcePatches();
         this.mesh = buildClipmapMesh(scene);
         this.material = this._makeMaterial();
         this.mesh.material = this.material;
@@ -59,7 +61,7 @@ export class Ocean {
                     "cascadeMatrices", "cascadeSplits", "cascadeParams",
                     "shadowTexel", "shadowSoftness", "shadowBias",
                     "fogDensity", "fogHeightFalloff", "fogStart", "aerialStrength",
-                    "ambientIntensity", "glintIntensity", "glintGrazing",
+                    "ambientIntensity", "glintIntensity", "glintGrazing", "icePatchData",
                     ...SPELL_LIGHT_UNIFORMS,
                 ],
                 samplers: ["skyLUT", "cascade0", "cascade1", "cascade2"],
@@ -135,17 +137,32 @@ export class Ocean {
 
     /** @param {number} x @param {number} z */
     heightAt(x, z) {
+        const iceWeight = this.icePatches.weightAt(x, z);
+        if (iceWeight > 0.001) {
+            // Flat: a frozen patch doesn't carry the open water's chop.
+            const waveY = this.field.heightAt(x, z);
+            return waveY * (1 - iceWeight) + this._iceLevel(x, z) * iceWeight;
+        }
         return this.field.heightAt(x, z);
+    }
+
+    /** The still-water level under a patch, ignoring chop (islands aside). */
+    _iceLevel(x, z) {
+        return this.field.isLand(x, z) ? this.field.heightAt(x, z) : 0;
     }
 
     /** @param {number} x @param {number} z @param {Vector3} out */
     normalAt(x, z, out) {
+        if (this.icePatches.weightAt(x, z) > 0.001) {
+            out.set(0, 1, 0); // flat and standable
+            return out;
+        }
         return this.field.normalAt(x, z, out);
     }
 
     /** @param {number} x @param {number} z */
     isLand(x, z) {
-        return this.field.isLand(x, z);
+        return this.field.isLand(x, z) || this.icePatches.weightAt(x, z) > 0.5;
     }
 
     /**
@@ -157,6 +174,7 @@ export class Ocean {
     update(cameraPos, focus, dt) {
         const windAngle = (S.windDirection * Math.PI) / 180;
         this.field.update(dt, windAngle, S.waveHeight, S.waveSpeed);
+        this.icePatches.update(dt);
 
         const m = this.material;
         _lod.set(focus.x, focus.z);
@@ -192,6 +210,14 @@ export class Ocean {
         m.setFloat("ambientIntensity", S.ambientIntensity);
         m.setFloat("glintIntensity", S.glintIntensity);
         m.setFloat("glintGrazing", S.glintGrazing);
+
+        const ip = this.icePatches;
+        const iceArr = [];
+        for (let i = 0; i < 4; i++) {
+            const alive = ip.age[i] < ip.life[i];
+            iceArr.push(ip.x[i], ip.z[i], ip.radius[i], alive ? 1 - ip.age[i] / ip.life[i] : 0);
+        }
+        m.setArray4("icePatchData", iceArr);
 
         const pm = this.prepassMat;
         if (pm) {
