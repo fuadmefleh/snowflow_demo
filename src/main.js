@@ -29,6 +29,7 @@ import { SpellSystem } from "./spells/spellSystem.js";
 import { PeerRoom } from "./net/peerRoom.js";
 import { NetSync } from "./net/sync.js";
 import { RemotePlayerManager } from "./net/remotePlayers.js";
+import { Lobby } from "./ui/lobby.js";
 import { Overlay } from "./ui/overlay.js";
 import { Sky } from "./render/sky.js";
 import { ShadowSystem } from "./render/shadows.js";
@@ -41,24 +42,16 @@ import * as loading from "./core/loading.js";
 // ------------------------------------------------------- module-scope scratch
 const _vel = new Vector3();
 
-async function boot() {
-    // Dev convenience: `?peers=N` auto-opens N-1 more windows to this same
-    // page for fast multiplayer iteration without juggling windows by hand.
-    // `autoopened=1` on the opened windows prevents them from opening more.
-    const params = new URLSearchParams(location.search);
-    const peerCount = parseInt(params.get("peers") || "1", 10);
-    if (peerCount > 1 && !params.has("autoopened")) {
-        for (let i = 1; i < peerCount; i++) {
-            window.open(location.pathname + "?autoopened=1", "_blank");
-        }
-    }
-
+/**
+ * Boot the WebGPU scene and enter a room. Safe to call more than once — see
+ * `leaveToLobby()` below, which tears down everything this function creates.
+ * @param {PeerRoom} room already-connected (private) or connecting (public).
+ */
+async function enterGame(room) {
     const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById("view"));
 
-    if (!navigator.gpu) {
-        loading.fail("WebGPU is not available in this browser.");
-        return;
-    }
+    /** Cleanup callbacks for everything this call registers outside its own scope-local objects. */
+    const cleanups = [];
 
     await loading.phase("creating device", 0.05);
 
@@ -87,8 +80,10 @@ async function boot() {
 
     const applyScale = () => engine.setHardwareScalingLevel(1 / S.resolutionScale);
     applyScale();
-    onChange("resolutionScale", applyScale);
-    window.addEventListener("resize", () => engine.resize());
+    cleanups.push(onChange("resolutionScale", applyScale));
+    const onResize = () => engine.resize();
+    window.addEventListener("resize", onResize);
+    cleanups.push(() => window.removeEventListener("resize", onResize));
 
     installDrawCounter(engine);
     // WebGPU timestamp queries. The engine is created with `enableAllFeatures`,
@@ -133,7 +128,7 @@ async function boot() {
     const terrain = new Terrain(scene, sky, shadows);
     terrain.mesh.renderingGroupId = 1;
     await terrain.build();
-    onChange("showTerrain", (v) => (terrain.mesh.isVisible = v));
+    cleanups.push(onChange("showTerrain", (v) => (terrain.mesh.isVisible = v)));
     depthPass.registerCaster(terrain.mesh, terrain.makePrepassMaterial());
 
     await loading.phase("placing character", 0.62);
@@ -144,14 +139,15 @@ async function boot() {
 
     // The figure: skeleton, garment simulation, shell fur.
     const figure = new Character(scene, terrain, sky, shadows, character);
-    onChange("showCharacter", (v) => figure.setVisible(v));
+    cleanups.push(onChange("showCharacter", (v) => figure.setVisible(v)));
     figure.registerPrepass(depthPass);
 
     // Airborne snow: footfall kick now, the surf plume and spell spray later.
     const spray = new SprayField(scene, terrain, sky, shadows);
 
     // ---------------------------------------------------------- multiplayer
-    const room = new PeerRoom();
+    // `room` is passed in already-connected (private rooms) or connecting in
+    // the background (public play) — see `Lobby`, which owns that decision.
     const net = new NetSync(room);
     // Local writers relay through here instead of straight to terrain.deform,
     // so every local brush (feet, wake, spells) reaches other peers uniformly.
@@ -163,7 +159,7 @@ async function boot() {
 
     // The breaking wave, its bow crest and the plume it sheds.
     const wake = new SurfWake(scene, sky, shadows, character, spray, terrain);
-    onChange("showWake", (v) => wake.setEnabled(v));
+    cleanups.push(onChange("showWake", (v) => wake.setEnabled(v)));
     wake.registerPrepass(depthPass);
 
     // The five spells, the water body they bend and the ice they leave. Every
@@ -236,17 +232,15 @@ async function boot() {
     spells.finishWarmUp();
 
     // ------------------------------------------------------------ networking
-    // Best-effort: no RTCPeerConnection, an unreachable broker, or every room
-    // slot full all fall back to solo play, with a small transient note.
-    //
-    // Deliberately NOT awaited. `PeerRoom.connect()` can take up to
-    // `maxSlots * CONNECT_TIMEOUT_MS` (up to ~30s) to give up on an
-    // unreachable broker, and this networking block runs before the render
-    // loop starts — awaiting it here would leave the loading screen frozen
-    // for however long that takes, turning a documented, deliberate "fail
-    // silently into solo" posture into a broken-looking boot. The run loop
-    // starts immediately regardless; multiplayer attaches (or shows the
-    // solo-fallback note) whenever the connect attempt actually resolves.
+    // Private rooms arrive already connected (`Lobby` resolved `connect()`-
+    // equivalent work before ever calling `onEnter`). Public rooms arrive
+    // NOT yet connected — `Lobby.playPublic()` deliberately never calls
+    // `room.connect()` itself (calling it twice on one `PeerRoom` would race
+    // two concurrent slot searches against the same internal state), so this
+    // is the one place `connect()` is triggered for the public path.
+    // Deliberately not awaited: this function must not block the loading
+    // screen on it (see the multiplayer plan's own history for why — an
+    // unreachable broker used to freeze boot for up to ~30s here).
     const netNote = document.getElementById("net-note");
     const showNetNote = (text) => {
         if (!netNote) return;
@@ -257,16 +251,23 @@ async function boot() {
     if (!window.RTCPeerConnection) {
         showNetNote("multiplayer unavailable in this browser · playing solo");
     } else {
-        room.connect().then(() => {
-            // The spec calls out auto-joining a public room as something
-            // that must not happen silently — this is that acknowledgement,
-            // not just the failure-path notes below.
+        // `room.roomId` is only ever set once `connect()` (or its private-
+        // room equivalent) has actually succeeded — so its presence here
+        // distinguishes "already connected by Lobby" (private) from "not
+        // connected yet, needs triggering" (public) unambiguously.
+        const reportOutcome = () => {
             const n = room.memberIds.length + 1;
             showNetNote(`multiplayer connected · ${n} player${n === 1 ? "" : "s"}`);
-        }).catch((err) => {
-            console.debug("[net] multiplayer unavailable:", err);
-            showNetNote("multiplayer unreachable · playing solo");
-        });
+        };
+        if (room.roomId) {
+            // Already connected (private room, resolved in the lobby).
+            reportOutcome();
+        } else {
+            room.connect().then(reportOutcome).catch((err) => {
+                console.debug("[net] multiplayer unavailable:", err);
+                showNetNote("multiplayer unreachable · playing solo");
+            });
+        }
     }
 
     // ------------------------------------------------------------- run loop
@@ -363,9 +364,72 @@ async function boot() {
         room, net, remotePlayers,
         S, input, perfStats: stats,
     };
+
+    const leaveBtn = document.getElementById("leave-room");
+    if (leaveBtn) leaveBtn.classList.add("show");
+
+    currentSession = {
+        cleanups, engine, scene, room, remotePlayers,
+        stopRenderLoop: () => engine.stopRenderLoop(),
+    };
 }
 
-boot().catch((err) => {
-    console.error(err);
-    loading.fail("Startup failed — see console.");
+/** @type {{cleanups: (() => void)[], engine: any, scene: any, room: PeerRoom, remotePlayers: RemotePlayerManager, stopRenderLoop: () => void}|null} */
+let currentSession = null;
+
+/** Tear down everything the current `enterGame()` call created. Safe to call when nothing is active. */
+function teardownCurrentSession() {
+    if (!currentSession) return;
+    const { cleanups, engine, scene, room, remotePlayers, stopRenderLoop } = currentSession;
+    stopRenderLoop();
+    for (const fn of cleanups) fn();
+    if (document.pointerLockElement) document.exitPointerLock();
+    remotePlayers.dispose();
+    room.dispose();
+    scene.dispose();
+    engine.dispose();
+    globalThis.SNOWFLOW = undefined;
+    const leaveBtn = document.getElementById("leave-room");
+    if (leaveBtn) leaveBtn.classList.remove("show");
+    const netNote = document.getElementById("net-note");
+    if (netNote) netNote.classList.remove("show");
+    currentSession = null;
+}
+
+function leaveToLobby() {
+    teardownCurrentSession();
+    lobby.show();
+}
+
+const lobby = new Lobby({
+    onEnter: (room) => {
+        enterGame(room).catch((err) => {
+            console.error(err);
+            loading.fail("Startup failed — see console.");
+        });
+    },
 });
+
+document.getElementById("leave-room")?.addEventListener("click", leaveToLobby);
+
+if (!navigator.gpu) {
+    loading.fail("WebGPU is not available in this browser.");
+} else {
+    // Dev convenience: `?peers=N` auto-opens N-1 more windows to this same
+    // page for fast multiplayer iteration, and auto-selects "Play Public"
+    // in every window (including this one) so testing doesn't need N manual
+    // clicks through the lobby. `autoopened=1` on the opened windows
+    // prevents them from opening further windows of their own.
+    const params = new URLSearchParams(location.search);
+    const peerCount = parseInt(params.get("peers") || "1", 10);
+    if (peerCount > 1 && !params.has("autoopened")) {
+        for (let i = 1; i < peerCount; i++) {
+            window.open(location.pathname + "?autoopened=1", "_blank");
+        }
+    }
+    if (peerCount > 1) {
+        lobby.playPublic();
+    } else {
+        lobby.show();
+    }
+}
