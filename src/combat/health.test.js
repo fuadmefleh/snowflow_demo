@@ -110,6 +110,21 @@ describe("HealthState", () => {
         expect(spells.inputEnabled).toBe(true);
     });
 
+    it("heal() restores HP capped at max", () => {
+        health.applyHit({ key: 1, damage: 40, knock: null, freeze: 0 });
+        health.heal(15);
+        expect(health.hp).toBe(S.combatHpMax - 40 + 15);
+
+        health.heal(1000);
+        expect(health.hp).toBe(S.combatHpMax);
+    });
+
+    it("heal() is a no-op while knocked out", () => {
+        health.applyHit({ key: 3, damage: S.combatHpMax, knock: null, freeze: 0 });
+        health.heal(50);
+        expect(health.hp).toBe(0);
+    });
+
     it("respawns at full health near the origin once the knockout timer elapses", () => {
         let respawned = false;
         health.onRespawn = () => (respawned = true);

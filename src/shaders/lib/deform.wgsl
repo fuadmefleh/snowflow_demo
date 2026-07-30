@@ -50,6 +50,64 @@ fn deformFalloff(worldXZ: vec2f, centre: vec2f, size: f32) -> f32 {
 /// Cost is close to free in practice: the whole clipmap is 870 m across and the
 /// deformation window is 80 m, so the falloff test rejects the overwhelming
 /// majority of vertices before a single fetch.
+struct DeformState {
+    depth: f32,
+    berm: f32,
+    compression: f32,
+    ice: f32,
+    // (dh/dx, dh/dz) contribution, already scaled by `depthScale` and the
+    // window falloff — add straight into the caller's own slope/gradient
+    // accumulator before it goes through `normalFromGradient`.
+    gradX: f32,
+    gradZ: f32,
+}
+
+/// The other read side of the buffer: scalar state (for albedo/roughness —
+/// see `terrainMaterial` in lib/shading.wgsl) plus the slope those same
+/// channels imply (for the shading normal). Shared with `deformHeight`
+/// above for the reason the file header gives — two fetches of the same
+/// texture describing two different things about the *same* trench must
+/// never drift into disagreeing about where it is.
+fn deformState(
+    tex: texture_2d<f32>, samp: sampler,
+    worldXZ: vec2f, centre: vec2f, size: f32, texel: f32, depthScale: f32,
+    footprintMin: f32
+) -> DeformState {
+    let dWeight = deformFalloff(worldXZ, centre, size);
+    if (dWeight <= 0.001) {
+        return DeformState(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    }
+
+    let dUV = deformUV(worldXZ, size);
+    let c = textureSampleLevel(tex, samp, dUV, 0.0);
+
+    // Gradient of (berm - depression), by central difference, with a step
+    // that widens with the pixel rather than fading out at a fixed range —
+    // see the long note on this at its original call site in
+    // snow.fragment.wgsl if you're wondering why.
+    let step = max(texel * 2.0, footprintMin * 1.4);
+    let eUV = step / size;
+
+    let dxA = textureSampleLevel(tex, samp, dUV + vec2f(eUV, 0.0), 0.0);
+    let dxB = textureSampleLevel(tex, samp, dUV - vec2f(eUV, 0.0), 0.0);
+    let dzA = textureSampleLevel(tex, samp, dUV + vec2f(0.0, eUV), 0.0);
+    let dzB = textureSampleLevel(tex, samp, dUV - vec2f(0.0, eUV), 0.0);
+    let sx = (dxA.g - dxA.r) - (dxB.g - dxB.r);
+    let sz = (dzA.g - dzA.r) - (dzB.g - dzB.r);
+
+    let wide = clamp(footprintMin / (texel * 4.0), 0.0, 1.0) * 0.8;
+    let df = mix(c, (c + dxA + dxB + dzA + dzB) * 0.2, wide);
+
+    return DeformState(
+        df.r * dWeight,
+        df.g * dWeight,
+        clamp(df.b, 0.0, 1.0) * dWeight,
+        clamp(df.a, 0.0, 1.0) * dWeight,
+        sx / (2.0 * step) * depthScale * dWeight,
+        sz / (2.0 * step) * depthScale * dWeight
+    );
+}
+
 fn deformHeight(
     tex: texture_2d<f32>, samp: sampler,
     worldXZ: vec2f, centre: vec2f, size: f32, scale: f32, spacing: f32

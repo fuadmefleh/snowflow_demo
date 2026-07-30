@@ -22,6 +22,7 @@
 #include<snowShading>
 #include<snowSpellLights>
 #include<snowAtmosphere>
+#include<snowBiome>
 
 varying vWorld: vec3f;
 varying vHeightUV: vec2f;
@@ -89,6 +90,14 @@ uniform screenSize: vec2f;
 /// term in this shader (shadows, deform geometry, aerial perspective) is
 /// shared between the two maps unchanged.
 uniform themeSand: f32;
+/// 0/1, mutually exclusive with `themeSand` — 1 on the lava map. Kept as a
+/// separate flag rather than folded into `themeSand` so the two land themes
+/// stay orthogonal switches instead of a three-way enum encoded in a float.
+uniform themeLava: f32;
+/// 1 on the elemental map — where `themeSand`/`themeLava` above stop being
+/// map-wide switches and `biomeWeights` (lib/biome.wgsl) decides them per
+/// pixel instead, since snow/sand/lava all coexist there in different places.
+uniform themeElemental: f32;
 
 // Spell lights. See `lib/spellLights.wgsl`; zero-count on almost every frame.
 uniform spellLightPos: array<vec4f, 4>;
@@ -219,56 +228,18 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // ------------------------------------------------------------ deformation
     // Depression, displaced berm mass and compression, written by feet, the
     // surf wake and every spell. Read here so lighting responds to carved snow
-    // exactly as it does to natural relief.
-    var compression = 0.0;
-    var iceAmount = 0.0;
-    var deformDepth = 0.0;
-    var deformBerm = 0.0;
-
-    let dWeight = deformFalloff(world.xz, uniforms.deformCenter, uniforms.deformSize);
-    if (dWeight > 0.001) {
-        let dUV = deformUV(world.xz, uniforms.deformSize);
-        let c = textureSampleLevel(deformTex, deformTexSampler, dUV, 0.0);
-
-        // Gradient of (berm - depression), by central difference.
-        //
-        // The step *widens with the pixel* rather than being fixed at two texels
-        // behind a distance fade. Two texels differenced at 30 m is a normal
-        // sampled far below the pixel's own footprint, so it aliases. Fading it
-        // out fixes the aliasing but stops the trail existing about fifteen
-        // metres out, and a run should be visible from across the field.
-        //
-        // Widening the baseline is the better answer: it is the low-pass filter
-        // the fade was standing in for. The difference stays bounded while the
-        // divisor grows, so the gradient rolls off smoothly with distance instead
-        // of being switched off, and the trail survives as a tonal line long
-        // after it has stopped being a shape.
-        //
-        // Keyed to the narrow footprint axis, so the width tracks how far away the
-        // snow is and not how obliquely it is being looked at.
-        let step = max(uniforms.deformTexel * 2.0, footprintMin * 1.4);
-        let eUV = step / uniforms.deformSize;
-
-        let dxA = textureSampleLevel(deformTex, deformTexSampler, dUV + vec2f(eUV, 0.0), 0.0);
-        let dxB = textureSampleLevel(deformTex, deformTexSampler, dUV - vec2f(eUV, 0.0), 0.0);
-        let dzA = textureSampleLevel(deformTex, deformTexSampler, dUV + vec2f(0.0, eUV), 0.0);
-        let dzB = textureSampleLevel(deformTex, deformTexSampler, dUV - vec2f(0.0, eUV), 0.0);
-        let sx = (dxA.g - dxA.r) - (dxB.g - dxB.r);
-        let sz = (dzA.g - dzA.r) - (dzB.g - dzB.r);
-
-        // The four neighbours are already fetched, so blending them into the
-        // state channels once the pixel is wider than a texel costs nothing and
-        // stops a distant trail breaking into a dotted line.
-        let wide = clamp(footprintMin / (uniforms.deformTexel * 4.0), 0.0, 1.0) * 0.8;
-        let df = mix(c, (c + dxA + dxB + dzA + dzB) * 0.2, wide);
-
-        deformDepth = df.r * dWeight;
-        deformBerm = df.g * dWeight;
-        compression = clamp(df.b, 0.0, 1.0) * dWeight;
-        iceAmount = clamp(df.a, 0.0, 1.0) * dWeight;
-
-        grad += vec2f(sx, sz) / (2.0 * step) * uniforms.deformDepthScale * dWeight;
-    }
+    // exactly as it does to natural relief. See `deformState` (lib/deform.wgsl)
+    // for the fetch itself — shared with the water map's shallow floor.
+    let ds = deformState(
+        deformTex, deformTexSampler, world.xz,
+        uniforms.deformCenter, uniforms.deformSize, uniforms.deformTexel,
+        uniforms.deformDepthScale, footprintMin
+    );
+    let deformDepth = ds.depth;
+    let deformBerm = ds.berm;
+    let compression = ds.compression;
+    let iceAmount = ds.ice;
+    grad += vec2f(ds.gradX, ds.gradZ);
 
     var N = normalFromGradient(grad);
 
@@ -322,83 +293,36 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // pushing albedo to white is what produces the blown-out clipped highlights
     // that read as "untextured white blob" rather than as snow.
     //
-    // Sand runs the same displacement-driven branches below (compression, the
-    // glaze channel, rock, loose/kicked-up mass) with a warm ochre palette and
-    // almost no subsurface scatter instead of snow's translucency — `sssStrength`
-    // is what actually drives the scatter term, and the sand map's preset in
+    // The palette itself — compression, glaze, rock, loose mass — is factored
+    // into `terrainMaterial` (lib/shading.wgsl), shared with the water map's
+    // shallow floor: the shoal's bed is meant to be this same reskinned
+    // material seen through a thin film of water, not a third palette. Sand
+    // runs the exact same branches with a warm ochre palette and almost no
+    // subsurface scatter instead of snow's translucency — `sssStrength` is
+    // what actually drives the scatter term, and the sand map's preset in
     // `SURFACE_THEMES` sets that near zero, so no branch is needed here for it.
-    let sandTheme = uniforms.themeSand;
-    var albedo = mix(vec3f(0.855, 0.885, 0.945), vec3f(0.74, 0.60, 0.40), sandTheme);
-    var roughness = mix(0.62, 0.75, sandTheme);
-    var f0 = mix(vec3f(0.028), vec3f(0.045), sandTheme);
-    var thickness = 1.0; // 1 = deep drift, 0 = thin crust
-
-    // Compressed: packed snow or damp, trodden sand — denser, darker, tighter
-    // specular, scatters less.
-    let compressedCol = mix(vec3f(0.62, 0.665, 0.755), vec3f(0.42, 0.32, 0.22), sandTheme);
-    albedo = mix(albedo, compressedCol, compression * 0.85);
-    roughness = mix(roughness, mix(0.34, 0.5, sandTheme), compression);
-    thickness = mix(thickness, 0.35, compression);
-
-    // The glaze channel: refrozen ice on the snow map, fused glass — from the
-    // Fulgurite spell — on the sand map. Both are smooth and genuinely
-    // reflective, just tinted differently.
-    let glazeCol = mix(vec3f(0.42, 0.56, 0.70), vec3f(0.16, 0.13, 0.10), sandTheme);
-    albedo = mix(albedo, glazeCol, iceAmount * 0.8);
-    roughness = mix(roughness, mix(0.07, 0.08, sandTheme), iceAmount);
-    f0 = mix(f0, vec3f(0.045), iceAmount);
-    thickness = mix(thickness, 0.15, iceAmount);
+    var sandTheme = uniforms.themeSand;
+    var lavaTheme = uniforms.themeLava;
+    if (uniforms.themeElemental > 0.5) {
+        // Three biomes in one map: which one a pixel belongs to comes from
+        // its position, not a single map-wide switch — see `biomeWeights`.
+        let biome = biomeWeights(world.xz);
+        sandTheme = biome.y;
+        lavaTheme = biome.z;
+    }
 
     // Exposed rock: dark alpine rock, or sun-bleached sandstone. Snow/sand keep
     // their grip on the flatter faces, so the mask is gated by slope rather
     // than applied flat.
     let rockExposed = rockMask * smoothstep(0.32, 0.66, 1.0 - N.y);
-    if (rockExposed > 0.001) {
-        let rn = noise2(world.xz * 2.3) * 0.5 + 0.5;
-        let rockCol = mix(
-            mix(vec3f(0.055, 0.058, 0.068), vec3f(0.115, 0.112, 0.118), rn),
-            mix(vec3f(0.34, 0.22, 0.14), vec3f(0.52, 0.36, 0.22), rn),
-            sandTheme
-        );
-        albedo = mix(albedo, rockCol, rockExposed);
-        roughness = mix(roughness, 0.85, rockExposed);
-        thickness = mix(thickness, 0.0, rockExposed);
-    }
 
-    // --- carved-snow surface state -----------------------------------------
-    // Freshly displaced mass is the opposite of trodden snow: it has just been
-    // broken up and thrown, so it is loose, bright and rough. Without this the
-    // berms shade identically to the trench and the whole trail flattens into
-    // one grey smear.
-    //
-    // Both numbers here must not make carved snow *less blue*, which is the one
-    // axis this material cannot afford to lose. Drain the cool cast out of a
-    // heavily worked patch and it reads as bare ground even while its luminance
-    // goes up — a warm-grey patch surrounded by blue-white snow is not snow.
-    //
-    //  1. The loose colour was a *whiter* white — B/R 1.078 against snow's 1.105
-    //     — so brightening toward it desaturated. It is now brighter than snow in
-    //     every channel and very slightly bluer, which is also the truer answer:
-    //     freshly broken snow has more surface per unit volume and scatters more,
-    //     and snow's scattering is what its blue comes from.
-    //  2. Roughness at 0.78 cut the ambient sky specular, through both the
-    //     roughness-dependent Fresnel and a blurrier mip. That term is one of the
-    //     bluest things in the frame, and a berm loses it exactly where the eye
-    //     is comparing it against snow that still has it. Loose snow is still
-    //     rougher than packed — it should be — just not by enough to strip the
-    //     sky out of it.
-    if (deformBerm > 0.002) {
-        let loose = clamp(deformBerm * 5.0, 0.0, 1.0);
-        let looseCol = mix(vec3f(0.895, 0.920, 0.965), vec3f(0.80, 0.66, 0.46), sandTheme);
-        albedo = mix(albedo, looseCol, loose * 0.55);
-        roughness = mix(roughness, 0.78, loose * 0.7);
-        thickness = mix(thickness, 1.0, loose * 0.6);
-        // Broken snow has crystal faces pointing everywhere; kicked-up sand has
-        // the same loose, many-grain-facet read. Either way it's where the
-        // chunky granular look at a trail edge comes from.
-        let chunk = noise2(world.xz * 34.0) * 0.5 + 0.5;
-        albedo *= 1.0 - loose * 0.10 * chunk;
-    }
+    let mat = terrainMaterial(
+        world, sandTheme, compression, iceAmount, rockExposed, deformBerm, lavaTheme
+    );
+    var albedo = mat.albedo;
+    var roughness = mat.roughness;
+    var f0 = mat.f0;
+    var thickness = mat.thickness;
 
     // Micro-occlusion in the grain crevices, and stronger in carved edges. See
     // the note where this is applied, at the bottom: it scales the whole

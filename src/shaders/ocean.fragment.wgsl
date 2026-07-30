@@ -2,13 +2,21 @@
 // sand/snow bed seen through a thin, moving skin of water, Fresnel-mixed
 // against the sky, with sun glitter reusing the same `snowGlints` the land
 // maps use for ice/mica sparkle and a foam band at wave crests and island
-// shorelines. No seafloor mesh exists, so the floor is a procedural colour
-// blended in through a small fixed "apparent depth" via Beer-Lambert
-// absorption, rather than a true refracted seabed — the same simplification
-// the crystal/wake shaders make about the surfaces behind them, aimed at a
-// much shallower number than open water would use.
+// shorelines. No seafloor mesh exists, so the floor's colour is blended in
+// through a small fixed "apparent depth" via Beer-Lambert absorption rather
+// than a true refracted seabed — the same simplification the crystal/wake
+// shaders make about the surfaces behind them, aimed at a much shallower
+// number than open water would use.
+//
+// The floor's palette is the real thing, though, not an approximation of it:
+// `terrainMaterial` (lib/shading.wgsl) is the same function `snow.fragment.wgsl`
+// calls for the land maps, and `deformState` (lib/deform.wgsl) is the same
+// terrain-state-buffer read — `Ocean.deform` is a real `DeformationField` now,
+// not the no-op stub it used to be, so wading and the surf carve leave the
+// same compression/loose-mass marks in this bed that they leave in snow.
 
 #include<snowNoise>
+#include<snowDeform>
 #include<snowShading>
 #include<snowSpellLights>
 #include<snowAtmosphere>
@@ -25,6 +33,8 @@ var cascade1: texture_2d<f32>;
 var cascade1Sampler: sampler;
 var cascade2: texture_2d<f32>;
 var cascade2Sampler: sampler;
+var deformTex: texture_2d<f32>;
+var deformTexSampler: sampler;
 
 uniform cameraPos: vec3f;
 uniform sunDir: vec3f;
@@ -46,6 +56,11 @@ uniform ambientIntensity: f32;
 uniform glintIntensity: f32;
 uniform glintGrazing: f32;
 uniform icePatchData: array<vec4f, 4>; // xyz = (x, z, radius), w = weight (0 = inactive)
+
+uniform deformCenter: vec2f;
+uniform deformSize: f32;
+uniform deformTexel: f32;
+uniform deformDepthScale: f32;
 
 uniform time: f32;
 uniform windAngle: f32;
@@ -72,6 +87,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     let ddxW = dpdx(world);
     let ddyW = dpdy(world);
     let footprint = max(length(vec2f(length(ddxW.xz), length(ddyW.xz))), 1e-4);
+    // The narrow axis, for the same reason `snow.fragment.wgsl` takes it: a
+    // footprint or wake mark keyed off the averaged footprint changes shape
+    // when the camera tilts, not just when the player moves.
+    let footprintMin = max(min(length(ddxW.xz), length(ddyW.xz)), 1e-4);
 
     // Normal from a central difference of the same height function the mesh
     // is displaced by — same reconstruction, so shading agrees with geometry.
@@ -80,7 +99,20 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
            - oceanSurfaceHeight(world.x - e, world.z, uniforms.time, uniforms.windAngle, uniforms.waveAmp, uniforms.waveSpeed);
     let hz = oceanSurfaceHeight(world.x, world.z + e, uniforms.time, uniforms.windAngle, uniforms.waveAmp, uniforms.waveSpeed)
            - oceanSurfaceHeight(world.x, world.z - e, uniforms.time, uniforms.windAngle, uniforms.waveAmp, uniforms.waveSpeed);
-    let N = normalize(vec3f(-hx / (2.0 * e), 1.0, -hz / (2.0 * e)));
+    // The wave slope, plus whatever the terrain state buffer adds — footfalls
+    // and the surf carve leave a dimple in the shading normal here exactly the
+    // way they leave one in the snow, via the same shared read
+    // (`deformState`, lib/deform.wgsl). No geometry displacement: this mesh
+    // has no baked height texture for a mark to actually sink into, so the
+    // buffer only ever perturbs shading, never the silhouette.
+    var slope = vec2f(hx / (2.0 * e), hz / (2.0 * e));
+    let ds = deformState(
+        deformTex, deformTexSampler, world.xz,
+        uniforms.deformCenter, uniforms.deformSize, uniforms.deformTexel,
+        uniforms.deformDepthScale, footprintMin
+    );
+    slope += vec2f(ds.gradX, ds.gradZ);
+    let N = normalFromGradient(slope);
 
     let bump = oceanIslandBump(world.x, world.z);
     // `smoothstep` is spec-undefined when edge0 > edge1 (see the note in
@@ -124,9 +156,20 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // A slow noise gives it channels-and-flats variety instead of reading as
     // a single uniform pool, and the last stretch before a shoreline shoals
     // out further still, same as a real sandbar does.
+    //
+    // The palette itself is `terrainMaterial` (lib/shading.wgsl) forced to
+    // the sand look — the same reskinned material the land maps show, not a
+    // third hand-tuned one, so wading, the surf carve and every spell that
+    // already writes here (Sweep/Ribbon/Bloom/Vortex) leave the same
+    // compression/loose-mass response in the bed that they leave in snow.
+    // `iceAmount` and `rockExposed` are both forced to 0: Freeze uses its own
+    // `IcePatches` system (folded in separately below), and there is no rock
+    // to expose on the open floor away from an island.
     let floorGrain = noise2(world.xz * 3.2) * 0.5 + 0.5;
     let floorGrain2 = noise2(world.xz * 12.0) * 0.5 + 0.5;
-    let floorAlbedo = mix(vec3f(0.60, 0.51, 0.36), vec3f(0.76, 0.68, 0.50), floorGrain * floorGrain2);
+    let grainMul = mix(0.92, 1.06, floorGrain * floorGrain2);
+    let floorMat = terrainMaterial(world, 1.0, ds.compression, 0.0, 0.0, ds.berm, 0.0);
+    let floorAlbedo = floorMat.albedo * grainMul;
 
     // Ankle-deep, not knee-deep: the whole point of a shoal over an ocean.
     // Even the "deepest" channel here is a wet-sand few centimetres, so the

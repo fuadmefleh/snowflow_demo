@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { MSG, clampBrush, clampMotion, clampSpellPayload, clampProfile, clampHitPayload } from "./protocol.js";
 import { CHARACTER_VARIANTS } from "../character/variants.js";
 import { CHAR_PALETTES } from "../character/palette.js";
+import { SAGE_CLASSES } from "../character/classes.js";
 
 describe("MSG", () => {
     it("has one string constant per message type", () => {
@@ -91,9 +92,20 @@ describe("clampSpellPayload", () => {
         expect(clampSpellPayload(5, {})).toEqual({});
     });
 
+    it("validates the class signature skill's combined aim + target payload", () => {
+        const out = clampSpellPayload(6, { ax: 3, az: 4, tx: 99999, ty: 2, tz: -99999 });
+        expect(out.ax).toBeCloseTo(0.6, 5);
+        expect(out.az).toBeCloseTo(0.8, 5);
+        expect(out.tx).toBe(1000);
+        expect(out.ty).toBe(2);
+        expect(out.tz).toBe(-1000);
+        expect(clampSpellPayload(6, {})).toBeNull();
+        expect(clampSpellPayload(6, { ax: 1, az: 0 })).toBeNull(); // missing target point
+    });
+
     it("returns null for an invalid key or a malformed payload", () => {
         expect(clampSpellPayload(0, { x: 1, y: 1, z: 1 })).toBeNull();
-        expect(clampSpellPayload(6, {})).toBeNull();
+        expect(clampSpellPayload(7, {})).toBeNull();
         expect(clampSpellPayload(1.5, {})).toBeNull();
         expect(clampSpellPayload(1, null)).toBeNull();
         expect(clampSpellPayload(3, { x: "nope", y: 1, z: 1 })).toBeNull();
@@ -102,22 +114,29 @@ describe("clampSpellPayload", () => {
 
 describe("clampProfile", () => {
     it("passes through a valid profile", () => {
-        expect(clampProfile({ variant: 1, paletteIndex: 2 })).toEqual({ variant: 1, paletteIndex: 2 });
+        expect(clampProfile({ variant: 1, paletteIndex: 2, sageClass: 3 }))
+            .toEqual({ variant: 1, paletteIndex: 2, sageClass: 3 });
     });
 
-    it("accepts every real variant and palette index", () => {
+    it("accepts every real variant, palette and sage class index", () => {
         for (let v = 0; v < CHARACTER_VARIANTS.length; v++) {
             for (let p = 0; p < CHAR_PALETTES.length; p++) {
-                expect(clampProfile({ variant: v, paletteIndex: p })).toEqual({ variant: v, paletteIndex: p });
+                for (let c = 0; c < SAGE_CLASSES.length; c++) {
+                    expect(clampProfile({ variant: v, paletteIndex: p, sageClass: c }))
+                        .toEqual({ variant: v, paletteIndex: p, sageClass: c });
+                }
             }
         }
     });
 
     it("rejects out-of-range, non-integer or missing fields", () => {
-        expect(clampProfile({ variant: -1, paletteIndex: 0 })).toBeNull();
-        expect(clampProfile({ variant: CHARACTER_VARIANTS.length, paletteIndex: 0 })).toBeNull();
-        expect(clampProfile({ variant: 0, paletteIndex: CHAR_PALETTES.length })).toBeNull();
-        expect(clampProfile({ variant: 1.5, paletteIndex: 0 })).toBeNull();
+        expect(clampProfile({ variant: -1, paletteIndex: 0, sageClass: 0 })).toBeNull();
+        expect(clampProfile({ variant: CHARACTER_VARIANTS.length, paletteIndex: 0, sageClass: 0 })).toBeNull();
+        expect(clampProfile({ variant: 0, paletteIndex: CHAR_PALETTES.length, sageClass: 0 })).toBeNull();
+        expect(clampProfile({ variant: 0, paletteIndex: 0, sageClass: -1 })).toBeNull();
+        expect(clampProfile({ variant: 0, paletteIndex: 0, sageClass: SAGE_CLASSES.length })).toBeNull();
+        expect(clampProfile({ variant: 1.5, paletteIndex: 0, sageClass: 0 })).toBeNull();
+        expect(clampProfile({ variant: 0, paletteIndex: 0 })).toBeNull();
         expect(clampProfile({ variant: 0 })).toBeNull();
         expect(clampProfile(null)).toBeNull();
         expect(clampProfile("nope")).toBeNull();
@@ -150,11 +169,16 @@ describe("clampHitPayload", () => {
         expect(out.freeze).toBe(10);
     });
 
+    it("accepts key 6, the class signature skill", () => {
+        const out = clampHitPayload({ targetId: "peer-1", key: 6, damage: 20, knock: { x: 3, z: 0 }, freeze: 0 });
+        expect(out).toEqual({ targetId: "peer-1", key: 6, damage: 20, knock: { x: 3, z: 0 }, freeze: 0 });
+    });
+
     it("rejects a malformed payload", () => {
         expect(clampHitPayload(null)).toBeNull();
         expect(clampHitPayload({ targetId: "", key: 1, damage: 1 })).toBeNull();
         expect(clampHitPayload({ targetId: "p", key: 0, damage: 1 })).toBeNull();
-        expect(clampHitPayload({ targetId: "p", key: 6, damage: 1 })).toBeNull();
+        expect(clampHitPayload({ targetId: "p", key: 7, damage: 1 })).toBeNull();
         expect(clampHitPayload({ targetId: "p", key: 1.5, damage: 1 })).toBeNull();
         expect(clampHitPayload({ targetId: "p", key: 1, damage: "nope" })).toBeNull();
         expect(clampHitPayload({ targetId: "p", key: 1, damage: 1, knock: { x: "nope", z: 0 } })).toBeNull();

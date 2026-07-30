@@ -26,6 +26,7 @@ import crystalLib from "./lib/crystal.wgsl?raw";
 import postCommonLib from "./lib/postCommon.wgsl?raw";
 import ridgeLib from "./lib/ridge.wgsl?raw";
 import oceanSurfaceLib from "./lib/oceanSurface.wgsl?raw";
+import biomeLib from "./lib/biome.wgsl?raw";
 
 import heightBakeFrag from "./heightBake.fragment.wgsl?raw";
 import auxBakeFrag from "./auxBake.fragment.wgsl?raw";
@@ -72,6 +73,9 @@ import oceanFrag from "./ocean.fragment.wgsl?raw";
 import oceanDepthVert from "./oceanDepth.vertex.wgsl?raw";
 import oceanPrepassVert from "./oceanPrepass.vertex.wgsl?raw";
 
+import lakeVert from "./lake.vertex.wgsl?raw";
+import lakeFrag from "./lake.fragment.wgsl?raw";
+
 const INCLUDES = {
     snowNoise: noiseLib,
     snowTerrain: terrainLib,
@@ -88,6 +92,7 @@ const INCLUDES = {
     snowPostCommon: postCommonLib,
     snowRidge: ridgeLib,
     snowOceanSurface: oceanSurfaceLib,
+    snowBiome: biomeLib,
 };
 
 const SHADERS = {
@@ -142,6 +147,12 @@ const SHADERS = {
     oceanDepthPixelShader: depthFrag, // reuse terrainDepth's colourless fragment
     oceanPrepassVertexShader: oceanPrepassVert,
     oceanPrepassPixelShader: prepassFrag, // reuse the shared depth-prepass fragment
+
+    // The elemental map's lake — not registered as a shadow caster or into
+    // the depth prepass (see the file header): a flat pond casting no shadow
+    // of its own is a defensible cut, unlike the terrain and character.
+    lakeVertexShader: lakeVert,
+    lakePixelShader: lakeFrag,
 };
 
 let registered = false;

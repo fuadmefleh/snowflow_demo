@@ -11,7 +11,7 @@
 function loadSurfaceTheme() {
     try {
         const v = localStorage.getItem("snowflow.surfaceTheme");
-        return v === "sand" || v === "water" ? v : "snow";
+        return v === "sand" || v === "water" || v === "lava" || v === "elemental" ? v : "snow";
     } catch {
         return "snow";
     }
@@ -22,7 +22,7 @@ export const S = {
     // --------------------------------------------------------------- surface
     /** Which map is loaded. Drives the terrain/spell/particle material branch
      *  plus a bundle of atmosphere defaults — see `SURFACE_THEMES` below. */
-    surfaceTheme: loadSurfaceTheme(), // "snow" | "sand" | "water"
+    surfaceTheme: loadSurfaceTheme(), // "snow" | "sand" | "water" | "lava" | "elemental"
 
     // ---------------------------------------------------------------- quality
     preset: "ultra",
@@ -141,6 +141,17 @@ export const S = {
     /** Vortex — damage per second while caught in the column, plus a fling when it ends. */
     combatVortexDamagePerSec: 22,
     combatVortexFlingKnockback: 16,
+    /** Tidal Ward (Water Sage) — no damage; knocks back and heals the caster. */
+    combatWardKnockback: 10,
+    combatWardHeal: 20,
+    /** Gale Dash (Air Sage) — no damage; knockback only, in front of the caster. */
+    combatDashKnockback: 8,
+    /** Stone Spike (Earth Sage) — a single hit at the target point. */
+    combatSpikeDamage: 26,
+    combatSpikeKnockback: 12,
+    /** Cinder Burst (Fire Sage) — a single hit in a ring around the caster. */
+    combatCinderDamage: 20,
+    combatCinderKnockback: 10,
 
     // --------------------------------------------------------------- systems
     showTerrain: true,
@@ -264,6 +275,13 @@ export const SCHEMA = [
             { k: "combatFreezeDuration", l: "Freeze duration", t: "f", min: 0, max: 8, step: 0.5 },
             { k: "combatVortexDamagePerSec", l: "Vortex dmg/s", t: "f", min: 0, max: 60, step: 1 },
             { k: "combatVortexFlingKnockback", l: "Vortex fling", t: "f", min: 0, max: 30, step: 0.5 },
+            { k: "combatWardKnockback", l: "Ward knock", t: "f", min: 0, max: 30, step: 0.5 },
+            { k: "combatWardHeal", l: "Ward heal", t: "f", min: 0, max: 60, step: 1 },
+            { k: "combatDashKnockback", l: "Dash knock", t: "f", min: 0, max: 30, step: 0.5 },
+            { k: "combatSpikeDamage", l: "Spike dmg", t: "f", min: 0, max: 100, step: 1 },
+            { k: "combatSpikeKnockback", l: "Spike knock", t: "f", min: 0, max: 30, step: 0.5 },
+            { k: "combatCinderDamage", l: "Cinder dmg", t: "f", min: 0, max: 100, step: 1 },
+            { k: "combatCinderKnockback", l: "Cinder knock", t: "f", min: 0, max: 30, step: 0.5 },
         ],
     },
     {
@@ -328,6 +346,40 @@ export const SURFACE_THEMES = {
         showMountains: false,
         glintIntensity: 1.1, glintGrazing: 0.5, sssStrength: 0.15,
         exposure: 0.11, contrast: 1.1, bloomStrength: 0.16,
+    },
+    lava: {
+        // A low, ember-warm sun competing with airborne ash rather than
+        // clean daylight — nothing here throws snow's cool blue shadow.
+        sunElevation: 22, sunIntensity: 3.6, sunTempWarm: 1.0,
+        ambientBlue: 0.05,
+        // A thick, low haze layer, denser than sand's.
+        fogDensity: 0.014, fogHeightFalloff: 0.028,
+        // Volcanic peaks, lower than snow's alpine range.
+        mountainHeight: 1400,
+        // No ice-crystal glint and no subsurface scatter — the ground is
+        // scorched rock, not anything translucent.
+        glintIntensity: 0.18, glintGrazing: 0.55, sssStrength: 0.0,
+        macroHeightScale: 0.9, sastrugiStrength: 1.1,
+        // Ash carries more visible mass than sand's dust.
+        wakeSpray: 0.8,
+        // Dark basalt sits well below even sand's albedo, and the embers in
+        // it want a hotter bloom.
+        exposure: 0.10, contrast: 1.2, bloomStrength: 0.30,
+    },
+    // The one map that isn't a single material — snow, sand and lava sit
+    // side by side around a lake at the centre (see `terrain/biome.js`), so
+    // the atmosphere is a deliberately temperate middle ground rather than
+    // any one biome's extreme, and every other biome still reads as itself
+    // under it.
+    elemental: {
+        sunElevation: 26, sunIntensity: 4.4, sunTempWarm: 0.55,
+        ambientBlue: 0.7,
+        fogDensity: 0.007, fogHeightFalloff: 0.035,
+        mountainHeight: 1700,
+        glintIntensity: 0.5, glintGrazing: 0.65, sssStrength: 0.4,
+        macroHeightScale: 1.0, sastrugiStrength: 1.0,
+        wakeSpray: 0.85,
+        exposure: 0.115, contrast: 1.1, bloomStrength: 0.18,
     },
 };
 

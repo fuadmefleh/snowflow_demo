@@ -17,6 +17,7 @@
 import { PeerRoom } from "../net/peerRoom.js";
 import { CHARACTER_VARIANTS } from "../character/variants.js";
 import { CHAR_PALETTES } from "../character/palette.js";
+import { SAGE_CLASSES } from "../character/classes.js";
 
 const PRIVATE_ERROR_MESSAGES = {
     "not-found": "room not found — check the code",
@@ -55,7 +56,7 @@ function previewColor(angleDeg) {
 }
 
 export class Lobby {
-    /** @param {{ onEnter: (room: PeerRoom, profile: {variant: number, paletteIndex: number}) => void }} opts */
+    /** @param {{ onEnter: (room: PeerRoom, profile: {variant: number, paletteIndex: number, sageClass: number}) => void }} opts */
     constructor(opts) {
         this.onEnter = opts.onEnter;
 
@@ -82,12 +83,25 @@ export class Lobby {
         // behaviour or the `?peers=N` dev flag's auto-click.
         this._variant = loadIndex("snowflow.charVariant", CHARACTER_VARIANTS.length);
         this._paletteIndex = loadIndex("snowflow.charPalette", CHAR_PALETTES.length);
+        this._sageClass = loadIndex("snowflow.sageClass", SAGE_CLASSES.length);
 
-        this._variantBtns = Array.from(document.querySelectorAll(".lobby-variant-btn"));
+        this._variantBtns = Array.from(document.querySelectorAll(".lobby-variant-btn[data-variant]"));
         for (const btn of this._variantBtns) {
             btn.addEventListener("click", () => {
                 this._variant = parseInt(btn.dataset.variant, 10);
                 saveIndex("snowflow.charVariant", this._variant);
+                this._renderLookPicker();
+            });
+        }
+
+        // Which surface themes this character can surf on — see
+        // `character/classes.js`. Cosmetic-adjacent (same picker screen as
+        // the look), but it is the one choice here that changes gameplay.
+        this._sageBtns = Array.from(document.querySelectorAll(".lobby-variant-btn[data-sage]"));
+        for (const btn of this._sageBtns) {
+            btn.addEventListener("click", () => {
+                this._sageClass = parseInt(btn.dataset.sage, 10);
+                saveIndex("snowflow.sageClass", this._sageClass);
                 this._renderLookPicker();
             });
         }
@@ -140,6 +154,9 @@ export class Lobby {
         }
         for (let i = 0; i < this._paletteBtns.length; i++) {
             this._paletteBtns[i].classList.toggle("active", i === this._paletteIndex);
+        }
+        for (const btn of this._sageBtns) {
+            btn.classList.toggle("active", parseInt(btn.dataset.sage, 10) === this._sageClass);
         }
     }
 
@@ -247,6 +264,8 @@ export class Lobby {
 
     _enter(room) {
         this.hide();
-        this.onEnter(room, { variant: this._variant, paletteIndex: this._paletteIndex });
+        this.onEnter(room, {
+            variant: this._variant, paletteIndex: this._paletteIndex, sageClass: this._sageClass,
+        });
     }
 }

@@ -195,7 +195,7 @@ export class Overlay {
         mp.className = "presets";
         el.appendChild(mp);
         this.themeBtns = {};
-        for (const name of ["snow", "sand", "water"]) {
+        for (const name of ["snow", "sand", "water", "lava", "elemental"]) {
             const b = document.createElement("button");
             b.textContent = name;
             b.onclick = () => {

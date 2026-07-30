@@ -200,6 +200,109 @@ fn snowGlints(
     return sum * gate * intensity;
 }
 
+// ------------------------------------------------------------------ material
+
+/// The snow/sand palette: one function, shared by the land material
+/// (`snow.fragment.wgsl`) and the water map's shallow floor
+/// (`ocean.fragment.wgsl`), which is why it lives here instead of inline in
+/// either — the reskin between snow and sand is a runtime `mix` on
+/// `sandTheme`, not two shaders, and the shoal's bed is meant to be the same
+/// reskinned material seen through a thin film of water, not a third,
+/// hand-tuned palette that quietly drifts from the other two over time.
+struct TerrainMaterial {
+    albedo: vec3f,
+    roughness: f32,
+    f0: vec3f,
+    thickness: f32, // 1 = deep drift, 0 = thin crust
+}
+
+/// @param sandTheme 0 = snow palette, 1 = sand palette
+/// @param compression 0..1, packed snow / trodden wet sand
+/// @param iceAmount 0..1, refrozen glaze / fused glass
+/// @param rockExposed 0..1, bare rock breaking through, gated by slope by the
+///        caller — pass 0 where there is no rock to expose (e.g. the open
+///        ocean floor away from an island, which shades its own rock band).
+/// @param deformBerm metres, freshly displaced/kicked-up loose mass
+/// @param lavaTheme 0/1, mutually exclusive with `sandTheme` — applied as a
+///        final override on top of the snow/sand mix, rather than a third
+///        branch threaded through every line above, since only one theme is
+///        ever active on a given map.
+fn terrainMaterial(
+    world: vec3f, sandTheme: f32, compression: f32, iceAmount: f32,
+    rockExposed: f32, deformBerm: f32, lavaTheme: f32
+) -> TerrainMaterial {
+    var albedo = mix(vec3f(0.855, 0.885, 0.945), vec3f(0.74, 0.60, 0.40), sandTheme);
+    var roughness = mix(0.62, 0.75, sandTheme);
+    var f0 = mix(vec3f(0.028), vec3f(0.045), sandTheme);
+    var thickness = 1.0;
+
+    // Lava field: scorched basalt, dark and only faintly warm — the glow
+    // lives in the glaze channel below, not the base rock.
+    albedo = mix(albedo, vec3f(0.085, 0.062, 0.052), lavaTheme);
+    roughness = mix(roughness, 0.68, lavaTheme);
+    f0 = mix(f0, vec3f(0.04), lavaTheme);
+
+    // Compressed: packed snow or damp, trodden sand — denser, darker, tighter
+    // specular, scatters less. On lava this is ground trodden smooth over
+    // bare basalt, darker still.
+    let compressedCol = mix(
+        mix(vec3f(0.62, 0.665, 0.755), vec3f(0.42, 0.32, 0.22), sandTheme),
+        vec3f(0.045, 0.032, 0.028), lavaTheme
+    );
+    albedo = mix(albedo, compressedCol, compression * 0.85);
+    roughness = mix(roughness, mix(mix(0.34, 0.5, sandTheme), 0.40, lavaTheme), compression);
+    thickness = mix(thickness, 0.35, compression);
+
+    // The glaze channel: refrozen ice on the snow map, fused glass on the
+    // sand map, cooling molten rock on the lava map — the one place lava
+    // actually glows, since it is the same "the ground itself changed"
+    // channel every Crystallise cast writes into.
+    let glazeCol = mix(
+        mix(vec3f(0.42, 0.56, 0.70), vec3f(0.16, 0.13, 0.10), sandTheme),
+        vec3f(0.95, 0.30, 0.05), lavaTheme
+    );
+    albedo = mix(albedo, glazeCol, iceAmount * 0.8);
+    roughness = mix(roughness, mix(mix(0.07, 0.08, sandTheme), 0.12, lavaTheme), iceAmount);
+    f0 = mix(f0, vec3f(0.045), iceAmount);
+    thickness = mix(thickness, 0.15, iceAmount);
+
+    // Exposed rock: dark alpine rock, sun-bleached sandstone, or raw obsidian.
+    if (rockExposed > 0.001) {
+        let rn = noise2(world.xz * 2.3) * 0.5 + 0.5;
+        let rockCol = mix(
+            mix(
+                mix(vec3f(0.055, 0.058, 0.068), vec3f(0.115, 0.112, 0.118), rn),
+                mix(vec3f(0.34, 0.22, 0.14), vec3f(0.52, 0.36, 0.22), rn),
+                sandTheme
+            ),
+            mix(vec3f(0.025, 0.022, 0.028), vec3f(0.075, 0.055, 0.045), rn),
+            lavaTheme
+        );
+        albedo = mix(albedo, rockCol, rockExposed);
+        roughness = mix(roughness, 0.85, rockExposed);
+        thickness = mix(thickness, 0.0, rockExposed);
+    }
+
+    // Freshly displaced mass is the opposite of trodden snow/sand: loose,
+    // bright and rough. See the note at this function's land call site for
+    // why the colour and roughness numbers here must not desaturate it. On
+    // lava this is ash and cinder kicked up rather than snow or dust.
+    if (deformBerm > 0.002) {
+        let loose = clamp(deformBerm * 5.0, 0.0, 1.0);
+        let looseCol = mix(
+            mix(vec3f(0.895, 0.920, 0.965), vec3f(0.80, 0.66, 0.46), sandTheme),
+            vec3f(0.55, 0.28, 0.10), lavaTheme
+        );
+        albedo = mix(albedo, looseCol, loose * 0.55);
+        roughness = mix(roughness, 0.78, loose * 0.7);
+        thickness = mix(thickness, 1.0, loose * 0.6);
+        let chunk = noise2(world.xz * 34.0) * 0.5 + 0.5;
+        albedo *= 1.0 - loose * 0.10 * chunk;
+    }
+
+    return TerrainMaterial(albedo, roughness, f0, thickness);
+}
+
 // ------------------------------------------------------------------- shadows
 
 /// Poisson-ish disc, precomputed. Rotated per pixel so 12 taps look like far

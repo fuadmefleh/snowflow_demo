@@ -24,6 +24,7 @@ import { Scalar } from "@babylonjs/core/Maths/math.scalar";
 import { input } from "../core/input.js";
 import { expDamp } from "../core/camera.js";
 import { S } from "../core/settings.js";
+import { SAGE_CLASSES, canSurfTheme } from "./classes.js";
 
 const _wish = new Vector3();
 const _fwd = new Vector3();
@@ -47,15 +48,24 @@ const WADE_SPEED = 2.0;
 const WADE_ACCEL = 14;
 const WADE_DECEL = 16;
 
+/** Vertical takeoff speed, m/s — gives about a metre of air at `GRAVITY` below. */
+const JUMP_SPEED = 6.2;
+const GRAVITY = 19;
+
 /** Gait: metres of travel per full stride cycle, scaled by speed. */
 const STRIDE_BASE = 1.55;
 
 export class CharacterController {
     /**
      * @param {{ heightAt(x:number,z:number):number, normalAt(x:number,z:number,out:Vector3):Vector3 }} terrain
+     * @param {{name: string, surf: string[]}} [sageClass] which surface themes
+     *   this character is able to surf on — see `character/classes.js`.
+     *   Defaults to Air Sage (surfs everywhere), the closest match to the
+     *   demo's behaviour before classes existed.
      */
-    constructor(terrain) {
+    constructor(terrain, sageClass) {
         this.terrain = terrain;
+        this.sageClass = sageClass || SAGE_CLASSES[1];
 
         this.position = new Vector3(0, 0, 0);
         this.velocity = new Vector3(0, 0, 0);
@@ -69,9 +79,22 @@ export class CharacterController {
         /** 0 = walking, 1 = fully surfing. Eased. */
         this.surf = 0;
         this.surfActive = false;
+        /** True while this character's class can ride the current map's surface. */
+        this.canSurfHere = true;
 
         /** True while over open water on the water map (as opposed to an island). */
         this.inWater = false;
+
+        /** True while both feet have ground under them — false for the
+         *  duration of a jump's arc. */
+        this.grounded = true;
+        /** Vertical speed, m/s, positive up. Zero whenever `grounded` is true —
+         *  see `_verticalStep`. Kept separate from `velocity.y`, which stays
+         *  permanently zero by this class's own convention (see the ground
+         *  snap below): every horizontal system here already treats speed as
+         *  `hypot(velocity.x, velocity.z)`, and giving that vector a real Y
+         *  would silently change what every one of those reads. */
+        this.velocityY = 0;
 
         /**
          * True while combat has taken movement away — knocked out or frozen
@@ -140,14 +163,30 @@ export class CharacterController {
 
         this.prevVelocity.copyFrom(this.velocity);
         this.surfActive = input.surf;
+        // A sage can only ride the surface types their class rides — an Earth
+        // Sage holding the surf input on the snow map just walks, the same
+        // way holding it while stationary does nothing. `terrain.themeAt`
+        // resolves to `S.surfaceTheme` on every map except the elemental one,
+        // where snow/sand/lava/water genuinely coexist in different places
+        // (see `terrain/biome.js`) and the theme underfoot has to be looked
+        // up rather than read off one map-wide setting.
+        const localTheme = this.terrain.themeAt
+            ? this.terrain.themeAt(this.position.x, this.position.z)
+            : S.surfaceTheme;
+        this.canSurfHere = canSurfTheme(this.sageClass, localTheme);
+        // Can't drop into a surf stance mid-air — the board mode has its own
+        // velocity model with no notion of a vertical arc.
+        const surfWant = this.surfActive && this.canSurfHere && this.grounded;
 
         // Ease the surf blend — entering and exiting are transitions, not switches.
-        this.surf = expDamp(this.surf, this.surfActive ? 1 : 0, this.surfActive ? 2.6 : 3.4, h);
+        this.surf = expDamp(this.surf, surfWant ? 1 : 0, surfWant ? 2.6 : 3.4, h);
 
         rig.getFlatForward(_fwd);
         rig.getFlatRight(_right);
 
-        this.inWater = S.surfaceTheme === "water" && !this.terrain.isLand(this.position.x, this.position.z);
+        this.inWater =
+            (S.surfaceTheme === "water" || S.surfaceTheme === "elemental") &&
+            !this.terrain.isLand(this.position.x, this.position.z);
 
         if (this.frozen) this._decelStep(h);
         else if (this.surf > 0.5) this._surfStep(h, rig);
@@ -160,11 +199,7 @@ export class CharacterController {
         this.groundY = this.terrain.heightAt(this.position.x, this.position.z);
         this.terrain.normalAt(this.position.x, this.position.z, this.groundNormal);
 
-        // Snap with a little softness so micro-ripples (or the shoal's wave
-        // chop) don't jitter the rig. There is no separate underwater branch:
-        // the water map is a shallow shoal, so the feet always track the
-        // (shallow) wave height exactly the way they track dry ground.
-        this.position.y = expDamp(this.position.y, this.groundY, 26, h);
+        this._verticalStep(h);
         this.velocity.y = 0;
 
         // --------------------------------------------------------- bookkeeping
@@ -232,6 +267,41 @@ export class CharacterController {
             const k = Math.max(0, s - d) / s;
             this.velocity.x *= k;
             this.velocity.z *= k;
+        }
+    }
+
+    /**
+     * Jump takeoff, gravity and the ground snap, all in one place — a jump is
+     * just the ground snap below not firing for a while.
+     *
+     * `this.groundY` (this frame's height under the character) is already
+     * current by the time this runs — see the call site in `update`.
+     */
+    _verticalStep(h) {
+        // A fresh press only — holding Space must not re-fire every frame the
+        // character happens to touch down. Surfing has its own board physics
+        // with no vertical arc, and a knockout takes steering away entirely.
+        if (input.jumpPressed && this.grounded && this.surf < 0.5 && !this.frozen) {
+            this.velocityY = JUMP_SPEED;
+            this.grounded = false;
+        }
+
+        if (this.grounded) {
+            // Snap with a little softness so micro-ripples (or the shoal's
+            // wave chop) don't jitter the rig. There is no separate
+            // underwater branch: the water map is a shallow shoal, so the
+            // feet always track the (shallow) wave height exactly the way
+            // they track dry ground.
+            this.position.y = expDamp(this.position.y, this.groundY, 26, h);
+            return;
+        }
+
+        this.velocityY -= GRAVITY * h;
+        this.position.y += this.velocityY * h;
+        if (this.position.y <= this.groundY) {
+            this.position.y = this.groundY;
+            this.velocityY = 0;
+            this.grounded = true;
         }
     }
 
@@ -303,7 +373,10 @@ export class CharacterController {
         // travelling at nineteen metres a second. The gait is distance-driven, so
         // it answered that with a twelve-hertz cadence and the legs blurred. A
         // sprint is the fastest thing anyone walks at; above it, glide.
-        this.stepping = this.surf <= 0.5 && this.speed <= RUN_SPEED * 1.2;
+        //
+        // Airborne also holds the phase rather than advancing it — a jump
+        // shouldn't plant a footfall (and stamp a footprint) until it lands.
+        this.stepping = this.grounded && this.surf <= 0.5 && this.speed <= RUN_SPEED * 1.2;
         if (!this.stepping) {
             this.gaitPhase = 0;
             return;

@@ -82,6 +82,18 @@ export class HealthState {
         if (this.hp <= 0) this._knockOut();
     }
 
+    /**
+     * Restore HP, capped at max. Local-only, like every other read/write of
+     * `hp` here — a self-heal never crosses the network, since nothing about
+     * it is a claim a receiving peer would need to verify (contrast
+     * `applyHit`, which trusts an *incoming* claim from another peer).
+     * @param {number} amount
+     */
+    heal(amount) {
+        if (this.knockedOut) return;
+        this.hp = Math.min(S.combatHpMax, this.hp + amount);
+    }
+
     _knockOut() {
         this.koTimer = S.combatKoDuration;
         // A knockout supersedes any freeze already in progress — no point

@@ -10,6 +10,7 @@ import { ShaderMaterial } from "@babylonjs/core/Materials/shaderMaterial";
 import { ShaderLanguage } from "@babylonjs/core/Materials/shaderLanguage";
 import { buildClipmapMesh, BASE_SPACING, GRID_HALF_N } from "./clipmapMesh.js";
 import { OceanField } from "./oceanField.js";
+import { DeformationField } from "./deformation.js";
 import { IcePatches } from "../spells/icePatches.js";
 import { S } from "../core/settings.js";
 import { CASCADE_COUNT } from "../render/shadows.js";
@@ -36,17 +37,22 @@ export class Ocean {
         this.material = this._makeMaterial();
         this.mesh.material = this.material;
 
-        // Sweep, Ribbon, Bloom, and Vortex (src/spells/*.js) all call
-        // `ctx.deform.brush(...)` unconditionally as a secondary "disturb the
-        // ground" cosmetic detail alongside their main WaterBody-bending
-        // effect. `Terrain.deform` is a real `DeformationField`; open water has
-        // no equivalent for v1 (only Crystallize/Freeze gets real water-map
-        // handling, per the design spec), so this is a no-op stub purely to
-        // keep those four spells from crashing when cast on the water map —
-        // not a place to add real behaviour without expanding the spec first.
-        this.deform = { brush() {} };
+        // The same state buffer land uses. Sweep, Ribbon, Bloom, and Vortex
+        // (src/spells/*.js) already call `ctx.deform.brush(...)`
+        // unconditionally as a secondary "disturb the ground" detail
+        // alongside their main WaterBody-bending effect, so a real field here
+        // gets their marks on the shallow bed for free. `OceanContact`
+        // (vfx/oceanContact.js) is this map's footfall/wake writer, the
+        // equivalent of `SnowContact` on land. No geometry displacement:
+        // unlike the land clipmap, this mesh has no baked height texture to
+        // add a depression into, so the buffer only feeds the fragment
+        // shader's shading normal and albedo (see `deformState` in
+        // lib/deform.wgsl) — marks, not depth.
+        this.deform = new DeformationField(scene);
+        this._boundDeform = null;
 
         shadows.registerCaster(this.mesh, (c) => this._makeDepthMaterial(c));
+        this.setDeformTexture(this.deform.texture);
     }
 
     _makeMaterial() {
@@ -62,9 +68,10 @@ export class Ocean {
                     "shadowTexel", "shadowSoftness", "shadowBias",
                     "fogDensity", "fogHeightFalloff", "fogStart", "aerialStrength",
                     "ambientIntensity", "glintIntensity", "glintGrazing", "icePatchData",
+                    "deformCenter", "deformSize", "deformTexel", "deformDepthScale",
                     ...SPELL_LIGHT_UNIFORMS,
                 ],
-                samplers: ["skyLUT", "cascade0", "cascade1", "cascade2"],
+                samplers: ["skyLUT", "cascade0", "cascade1", "cascade2", "deformTex"],
                 shaderLanguage: ShaderLanguage.WGSL,
             }
         );
@@ -74,6 +81,18 @@ export class Ocean {
             mat.setTexture("cascade" + i, this.shadows.maps[i]);
         }
         return mat;
+    }
+
+    /**
+     * Point the beauty material at a deformation target. Called once per
+     * ping-pong flip. Only the beauty material needs it — unlike land, the
+     * depth prepass and shadow casters describe geometry that never moves
+     * here, so they have nothing to rebind.
+     * @param {import("@babylonjs/core/Materials/Textures/texture").Texture} tex
+     */
+    setDeformTexture(tex) {
+        this._boundDeform = tex;
+        this.material.setTexture("deformTex", tex);
     }
 
     /**
@@ -126,6 +145,8 @@ export class Ocean {
      * so the first rendered frame never pays a compile.
      */
     async warmUp() {
+        await this.deform.warmUp();
+        this.setDeformTexture(this.deform.texture);
         await whenReady(this.material, "ocean material", [this.mesh, false]);
         if (this.prepassMat) await whenReady(this.prepassMat, "ocean prepass", [this.mesh, false]);
         if (this._depthMats) {
@@ -176,6 +197,13 @@ export class Ocean {
         this.field.update(dt, windAngle, S.waveHeight, S.waveSpeed);
         this.icePatches.update(dt);
 
+        // Simulate before binding, same as `Terrain.update` — the material
+        // must sample the target written *this* frame, not last frame's.
+        const deformTex = this.deform.update(dt, focus);
+        if (deformTex !== this._boundDeform) {
+            this.setDeformTexture(deformTex);
+        }
+
         const m = this.material;
         _lod.set(focus.x, focus.z);
         m.setVector3("cameraPos", cameraPos);
@@ -210,6 +238,11 @@ export class Ocean {
         m.setFloat("ambientIntensity", S.ambientIntensity);
         m.setFloat("glintIntensity", S.glintIntensity);
         m.setFloat("glintGrazing", S.glintGrazing);
+
+        m.setVector2("deformCenter", this.deform.center);
+        m.setFloat("deformSize", this.deform.size);
+        m.setFloat("deformTexel", this.deform.texel);
+        m.setFloat("deformDepthScale", S.deformDepth);
 
         const ip = this.icePatches;
         const iceArr = [];
@@ -247,5 +280,6 @@ export class Ocean {
     dispose() {
         this.mesh.dispose();
         this.material.dispose();
+        this.deform.dispose();
     }
 }

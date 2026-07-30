@@ -12,6 +12,7 @@
 
 import { CHARACTER_VARIANTS } from "../character/variants.js";
 import { CHAR_PALETTES } from "../character/palette.js";
+import { SAGE_CLASSES } from "../character/classes.js";
 
 export const MSG = {
     HELLO: "hello",
@@ -110,12 +111,12 @@ const SPELL_RANGE = 1000;
  * that `onCast`'s params (world-space impact points, aim directions) were
  * the one remote-sourced input reaching a `.trigger()` call with no
  * validation at all, unlike brush calls and motion state.
- * @param {number} key 1..5
+ * @param {number} key 1..6
  * @param {any} payload
  * @returns {object|null}
  */
 export function clampSpellPayload(key, payload) {
-    if (typeof key !== "number" || key < 1 || key > 5 || !Number.isInteger(key)) return null;
+    if (typeof key !== "number" || key < 1 || key > 6 || !Number.isInteger(key)) return null;
     if (!payload || typeof payload !== "object") return null;
 
     if (key === 1) {
@@ -137,6 +138,21 @@ export function clampSpellPayload(key, payload) {
             x: clamp(payload.x, -SPELL_RANGE, SPELL_RANGE),
             y: clamp(payload.y, -SPELL_RANGE, SPELL_RANGE),
             z: clamp(payload.z, -SPELL_RANGE, SPELL_RANGE),
+        };
+    }
+    if (key === 6) {
+        // The class signature skill: {ax, az, tx, ty, tz} — SpellSystem always
+        // computes both the flat aim direction (Gale Dash) and a ground target
+        // point (Stone Spike) uniformly, and lets whichever skill is actually
+        // active use only the half it needs.
+        if (!isFiniteNum(payload.ax) || !isFiniteNum(payload.az)) return null;
+        if (!isFiniteNum(payload.tx) || !isFiniteNum(payload.ty) || !isFiniteNum(payload.tz)) return null;
+        const len = Math.hypot(payload.ax, payload.az) || 1;
+        return {
+            ax: payload.ax / len, az: payload.az / len,
+            tx: clamp(payload.tx, -SPELL_RANGE, SPELL_RANGE),
+            ty: clamp(payload.ty, -SPELL_RANGE, SPELL_RANGE),
+            tz: clamp(payload.tz, -SPELL_RANGE, SPELL_RANGE),
         };
     }
     // key === 5, Vortex: no params; the caster's own synced position drives it.
@@ -161,7 +177,7 @@ export function clampHitPayload(payload) {
     if (!payload || typeof payload !== "object") return null;
     const { targetId, key, damage, knock, freeze } = payload;
     if (typeof targetId !== "string" || !targetId) return null;
-    if (typeof key !== "number" || key < 1 || key > 5 || !Number.isInteger(key)) return null;
+    if (typeof key !== "number" || key < 1 || key > 6 || !Number.isInteger(key)) return null;
     if (!isFiniteNum(damage)) return null;
 
     let k = null;
@@ -184,16 +200,18 @@ export function clampHitPayload(payload) {
 
 /**
  * Validate a lobby-chosen look, relayed on connect so a remote peer's
- * `Character` is built with the right silhouette/palette from the start —
- * variant affects mesh construction, so it can't be swapped after the fact
- * the way a plain colour tint could.
- * @param {any} payload expected: {variant, paletteIndex}
- * @returns {{variant: number, paletteIndex: number}|null}
+ * `Character`/`SpellSystem` are built with the right silhouette/palette/class
+ * signature skill from the start — all three affect construction (mesh,
+ * garment panels, and which of the four `SKILL_CLASSES` gets built), so none
+ * of them can be swapped after the fact the way a plain colour tint could.
+ * @param {any} payload expected: {variant, paletteIndex, sageClass}
+ * @returns {{variant: number, paletteIndex: number, sageClass: number}|null}
  */
 export function clampProfile(payload) {
     if (!payload || typeof payload !== "object") return null;
-    const { variant, paletteIndex } = payload;
+    const { variant, paletteIndex, sageClass } = payload;
     if (!Number.isInteger(variant) || variant < 0 || variant >= CHARACTER_VARIANTS.length) return null;
     if (!Number.isInteger(paletteIndex) || paletteIndex < 0 || paletteIndex >= CHAR_PALETTES.length) return null;
-    return { variant, paletteIndex };
+    if (!Number.isInteger(sageClass) || sageClass < 0 || sageClass >= SAGE_CLASSES.length) return null;
+    return { variant, paletteIndex, sageClass };
 }

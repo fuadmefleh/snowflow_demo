@@ -503,9 +503,14 @@ function buildHood(B) {
 //  Fur
 // -----------------------------------------------------------------------------
 
-/** Shells per fur band. Below about 18 the layering is visible as banding. */
-const HOOD_SHELLS = 22;
-const CUFF_SHELLS = 18;
+/**
+ * Shells per fur band. Below about 18 the layering is visible as banding —
+ * the cuffs were sitting right at that threshold, so both bands get real
+ * headroom instead. The whole character's GPU cost is under 0.02ms against a
+ * 7.9ms budget (see the README's own measurements), so this is free.
+ */
+const HOOD_SHELLS = 30;
+const CUFF_SHELLS = 24;
 
 /**
  * Shell fur.

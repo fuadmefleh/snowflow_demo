@@ -31,6 +31,9 @@ uniform fogStart: f32;
 uniform aerialStrength: f32;
 /// 0 = snow map (a polar range), 1 = sand map (sun-bleached mesas).
 uniform themeSand: f32;
+/// 0/1, mutually exclusive with `themeSand` — 1 on the lava map (dark
+/// volcanic peaks, no snowline glow).
+uniform themeLava: f32;
 
 /// Shade a point on the far range.
 ///
@@ -51,14 +54,23 @@ fn shadeRidge(hit: RidgeHit, dir: vec3f) -> vec3f {
     let steep = 1.0 - N.y;
     let snowMask = clamp(1.0 - smoothstep(0.46, 0.80, steep), 0.0, 1.0);
 
-    let rock = mix(vec3f(0.052, 0.055, 0.066), vec3f(0.30, 0.19, 0.12), uniforms.themeSand);
-    let snow = mix(vec3f(0.855, 0.885, 0.945), vec3f(0.62, 0.42, 0.26), uniforms.themeSand);
+    let rock = mix(
+        mix(vec3f(0.052, 0.055, 0.066), vec3f(0.30, 0.19, 0.12), uniforms.themeSand),
+        vec3f(0.035, 0.028, 0.028), uniforms.themeLava
+    );
+    let snow = mix(
+        mix(vec3f(0.855, 0.885, 0.945), vec3f(0.62, 0.42, 0.26), uniforms.themeSand),
+        vec3f(0.10, 0.075, 0.065), uniforms.themeLava
+    );
     let albedo = mix(rock, snow, snowMask);
 
     let shadow = ridgeShadow(hit.pos, hit.height, L, uniforms.ridgeAmp);
 
     const INV_PI: f32 = 0.31830988618;
-    let diff = wrapDiffuse(dot(N, L), mix(0.15, 0.62, snowMask) * mix(1.0, 0.4, uniforms.themeSand));
+    let diff = wrapDiffuse(
+        dot(N, L),
+        mix(mix(0.15, 0.62, snowMask) * mix(1.0, 0.4, uniforms.themeSand), 0.20, uniforms.themeLava)
+    );
     var col = albedo * INV_PI * uniforms.sunRadiance * diff * shadow;
 
     // --- subsurface ---------------------------------------------------------
@@ -77,7 +89,7 @@ fn shadeRidge(hit: RidgeHit, dir: vec3f) -> vec3f {
     // on the sand map rather than swapped for a different term.
     let V = -dir;
     col += snowSubsurface(N, L, V, uniforms.sunRadiance, 0.45, snowMask, 1.0)
-         * albedo * mix(0.5, 1.0, shadow) * mix(1.0, 0.08, uniforms.themeSand);
+         * albedo * mix(0.5, 1.0, shadow) * mix(1.0, 0.08, uniforms.themeSand) * (1.0 - uniforms.themeLava);
 
     // Sky fill. At this distance it is most of what is left after extinction,
     // and it is the reason distant snow reads blue rather than grey.

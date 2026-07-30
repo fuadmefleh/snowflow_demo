@@ -24,10 +24,13 @@ import { Ribbon } from "../spells/ribbon.js";
 import { Bloom } from "../spells/bloom.js";
 import { Crystallize } from "../spells/crystallize.js";
 import { Vortex } from "../spells/vortex.js";
+import { SKILL_CLASSES } from "../spells/spellSystem.js";
+import { TidalWard } from "../spells/tidalWard.js";
 import { lerpSnapshot } from "./interp.js";
 import { paletteIndexForPeer } from "./palette.js";
 import { paletteForIndex } from "../character/palette.js";
 import { CHARACTER_VARIANTS } from "../character/variants.js";
+import { SAGE_CLASSES } from "../character/classes.js";
 
 /** Seconds of deliberate render delay, so there is always a snapshot on each side to interpolate between. */
 const INTERP_DELAY = 0.10;
@@ -103,7 +106,7 @@ function makeFakeRig(controller) {
 const NULL_DEFORM = { brush() {} };
 
 class RemotePlayer {
-    constructor(scene, terrain, sky, shadows, depthPass, spray, pools, variant, palette, castsShadows) {
+    constructor(scene, terrain, sky, shadows, depthPass, spray, pools, variant, palette, sageClass, castsShadows) {
         this.controller = makeShadowController();
         this.character = new Character(scene, terrain, sky, shadows, this.controller, {
             variant, palette, castsShadows,
@@ -135,7 +138,14 @@ class RemotePlayer {
         this.bloom = new Bloom(this.ctx);
         this.crystallize = new Crystallize(this.ctx);
         this.vortex = new Vortex(this.ctx);
-        this.spells = [this.sweep, this.ribbon, this.bloom, this.crystallize, this.vortex];
+        // Same lookup `SpellSystem` uses locally, so a remote peer's key-6
+        // cast replays through the same one of the four their own class
+        // would have built.
+        const SkillClass = SKILL_CLASSES[sageClass?.skill] || TidalWard;
+        this.classSkill = new SkillClass(this.ctx);
+        this.spells = [
+            this.sweep, this.ribbon, this.bloom, this.crystallize, this.vortex, this.classSkill,
+        ];
 
         /** @type {{recvTime:number, snap:object}[]} */
         this._buffer = [];
@@ -156,6 +166,7 @@ class RemotePlayer {
         } else if (key === 3) this.bloom.trigger(params.x, params.y, params.z);
         else if (key === 4) this.crystallize.trigger(params.x, params.y, params.z);
         else if (key === 5) this.vortex.trigger();
+        else if (key === 6) this.classSkill.trigger(params);
     }
 
     /** True once no motion has arrived for `TIMEOUT` seconds. */
@@ -248,24 +259,25 @@ export class RemotePlayerManager {
         /** @type {Map<string, RemotePlayer>} */
         this.players = new Map();
         /**
-         * Last known `{variant, paletteIndex}` per peer, kept *separately*
-         * from `players` and never cleared on despawn/timeout — see
-         * `_ensureSpawned` below for why a live instance and its profile
+         * Last known `{variant, paletteIndex, sageClass}` per peer, kept
+         * *separately* from `players` and never cleared on despawn/timeout —
+         * see `_ensureSpawned` below for why a live instance and its profile
          * have different lifetimes.
-         * @type {Map<string, {variant: number, paletteIndex: number}>}
+         * @type {Map<string, {variant: number, paletteIndex: number, sageClass: number}>}
          */
         this.profileCache = new Map();
     }
 
-    /** @param {{variant: number, paletteIndex: number}} profile */
+    /** @param {{variant: number, paletteIndex: number, sageClass: number}} profile */
     spawn(peerId, profile) {
         if (this.players.has(peerId)) return;
         const variant = CHARACTER_VARIANTS[profile.variant] || CHARACTER_VARIANTS[0];
         const palette = paletteForIndex(profile.paletteIndex);
+        const sageClass = SAGE_CLASSES[profile.sageClass] || SAGE_CLASSES[0];
         const castsShadows = this.players.size < this.maxShadowCasters;
         const rp = new RemotePlayer(
             this.scene, this.terrain, this.sky, this.shadows, this.depthPass, this.spray,
-            this.pools, variant, palette, castsShadows
+            this.pools, variant, palette, sageClass, castsShadows
         );
         this.players.set(peerId, rp);
     }
@@ -309,7 +321,7 @@ export class RemotePlayerManager {
         if (this.players.has(peerId)) return;
         let profile = this.profileCache.get(peerId);
         if (!profile) {
-            profile = { variant: 0, paletteIndex: paletteIndexForPeer(peerId) };
+            profile = { variant: 0, paletteIndex: paletteIndexForPeer(peerId), sageClass: 0 };
             this.profileCache.set(peerId, profile);
         }
         this.spawn(peerId, profile);

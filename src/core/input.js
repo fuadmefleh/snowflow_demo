@@ -21,7 +21,11 @@ export const input = {
     surf: false, // RMB held
     sprint: false, // shift
 
-    /** @type {number} 0 = none, else 1..5 — set on keydown, cleared each frame */
+    /** @type {boolean} Space — set on keydown, cleared each frame, same
+     *  edge-detected shape as `spellPressed` so a held key jumps once. */
+    jumpPressed: false,
+
+    /** @type {number} 0 = none, else 1..6 — set on keydown, cleared each frame */
     spellPressed: 0,
     /** @type {boolean} spell 2 (Ribbon) is a held cast */
     spellHeld2: false,
@@ -57,6 +61,7 @@ export function resetInput() {
     input.zoomDelta = 0;
     input.surf = false;
     input.sprint = false;
+    input.jumpPressed = false;
     input.spellPressed = 0;
     input.spellHeld2 = false;
     onToggleOverlay = null;
@@ -125,6 +130,8 @@ export function initInput(canvas, hooks) {
         if (e.repeat) return;
         keys[e.code] = true;
 
+        if (e.code === "Space") input.jumpPressed = true;
+
         const n = SPELL_KEYS[e.code];
         if (n) {
             input.spellPressed = n;
@@ -150,6 +157,7 @@ const SPELL_KEYS = {
     Digit3: 3,
     Digit4: 4,
     Digit5: 5,
+    Digit6: 6,
 };
 
 /** Resolve held keys into movement axes. Called once per frame before update. */
@@ -179,6 +187,7 @@ export function endFrame() {
     input.lookY = 0;
     input.zoomDelta = 0;
     input.spellPressed = 0;
+    input.jumpPressed = false;
 }
 
 export function isDown(code) {

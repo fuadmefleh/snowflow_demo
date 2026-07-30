@@ -258,7 +258,12 @@ export class Figure {
             + surf * (0.30 + 0.16 * ch.speed01);
         this.pitch = damp(this.pitch, pitchWant, 7, h);
 
-        const rollWant = ch.lean * (0.16 + 0.34 * surf);
+        // A slow weight-shift sway while idle, through the same channel `lean`
+        // already drives — so a standing figure isn't a locked statue, without
+        // adding a second, uncoordinated source of rotation. Faded out well
+        // before a walk's own roll would compete with it.
+        const idleSway = (1 - Math.min(1, run * 3)) * Math.sin(this._t * 0.62 + 0.7) * 0.015;
+        const rollWant = ch.lean * (0.16 + 0.34 * surf) + idleSway;
         this.roll = damp(this.roll, rollWant, 8, h);
 
         // Vertical bob: the pelvis drops through each stance and rises over the
@@ -268,8 +273,19 @@ export class Figure {
             (1 - surf) * (-0.028 * run * (0.5 - 0.5 * Math.cos(4 * Math.PI * ch.gaitPhase)));
         this.bob = damp(this.bob, bobWant, 18, h);
 
-        // Crouch: a little at running speed, a lot on the board.
-        const crouch = 0.035 * run + surf * (0.13 + 0.05 * ch.speed01);
+        // How far above the ground directly underfoot the controller's own Y
+        // sits — zero while grounded (`ch.position.y` is itself a softened
+        // copy of the ground height then; see `CharacterController._verticalStep`),
+        // and the jump's actual height in the air otherwise.
+        const gx = ch.position.x;
+        const gz = ch.position.z;
+        const groundY = this.terrain.heightAt(gx, gz);
+        const airLift = Math.max(0, ch.position.y - groundY);
+
+        // Crouch: a little at running speed, a lot on the board, knees drawn
+        // up a little further with height in a jump's arc.
+        const crouch =
+            0.035 * run + surf * (0.13 + 0.05 * ch.speed01) + Math.min(1, airLift * 3) * 0.09;
         this.hipY = damp(this.hipY, HIP_HEIGHT - crouch, 9, h);
 
         // The figure settles into the snow it is standing on. Reading the real
@@ -278,11 +294,7 @@ export class Figure {
         this.sink = damp(this.sink, 0.045 + surf * 0.055, 4, h);
 
         // ------------------------------------------------------------- spine
-        const gx = ch.position.x;
-        const gz = ch.position.z;
-        const groundY = this.terrain.heightAt(gx, gz);
-
-        const rootY = groundY - this.sink + this.hipY + this.bob;
+        const rootY = groundY + airLift - this.sink + this.hipY + this.bob;
 
         composeBasis(ch.facing, this.pitch, this.roll);
         const rX = _axes[0], rY = _axes[1], rZ = _axes[2];
@@ -295,11 +307,19 @@ export class Figure {
         composeBasis(ch.facing + twist, this.pitch, this.roll);
         this._setBone(B_ROOT, gx, rootY, gz, _axes[3], _axes[4], _axes[5], _axes[6], _axes[7], _axes[8]);
 
+        // Idle breathing: a slow rise along the pelvis's own up axis, faded out
+        // once gait or surf motion already reads as "alive" on its own. Neck,
+        // head, the hood and both shoulders are parented off the chest frame
+        // below, so this one small offset reads as the whole upper body
+        // breathing rather than a chest that moves independently of what it
+        // carries.
+        const breathe = (1 - Math.min(1, run * 2 + surf)) * Math.sin(this._t * 1.35) * 0.008;
+
         // Spine and chest lift along the pelvis up-axis, with the chest twisting
         // the opposite way and leaning a little further forward.
-        const spineY = rootY + uY * 0.11;
+        const spineY = rootY + uY * (0.11 + breathe * 0.4);
         this._setBone(
-            B_SPINE, gx + uX * 0.11, spineY, gz + uZ * 0.11,
+            B_SPINE, gx + uX * (0.11 + breathe * 0.4), spineY, gz + uZ * (0.11 + breathe * 0.4),
             uX, uY, uZ, fX, fY, fZ
         );
 
@@ -310,7 +330,7 @@ export class Figure {
         const cFx = _axes[6], cFy = _axes[7], cFz = _axes[8];
         const cRx = _axes[0], cRy = _axes[1], cRz = _axes[2];
 
-        const chestX = gx + uX * 0.31, chestY = rootY + uY * 0.31, chestZ = gz + uZ * 0.31;
+        const chestX = gx + uX * (0.31 + breathe), chestY = rootY + uY * (0.31 + breathe), chestZ = gz + uZ * (0.31 + breathe);
         this._setBone(B_CHEST, chestX, chestY, chestZ, cUx, cUy, cUz, cFx, cFy, cFz);
 
         const neckX = chestX + cUx * 0.20, neckY = chestY + cUy * 0.20, neckZ = chestZ + cUz * 0.20;

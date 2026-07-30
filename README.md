@@ -22,6 +22,7 @@ no meshes, no HDRIs and no animation data in this repository.
 | `Shift` | sprint |
 | **Right mouse (hold)** | snow-surf — carve across the field and throw a wake |
 | `1` – `5` | the five spells (`2` is a held cast) |
+| `6` | your Sage class's signature skill |
 | `F1` or `` ` `` | settings and performance overlay |
 
 The overlay exposes every art parameter as a live slider — sun angle, wind

@@ -29,6 +29,12 @@ const CRYSTALLIZE_HIT_RADIUS = 2.3;
 const RIBBON_HIT_RADIUS = 1.0;
 const VORTEX_HIT_RADIUS = 3.1;
 
+/** How far in front of the caster Gale Dash's one-shot knockback check lands. */
+const DASH_HIT_AHEAD = 2.0;
+const DASH_HIT_RADIUS = 2.6;
+const SPIKE_HIT_RADIUS = 1.6;
+const CINDER_HIT_RADIUS = 3.0;
+
 /** Seconds between continuous-damage `MSG.HIT` sends per target, so a body
  *  standing in a Ribbon/Vortex effect doesn't flood the reliable channel
  *  with one message a frame — the same "owed" accumulator pattern the
@@ -39,11 +45,18 @@ export class HitDetection {
     /**
      * @param {import("../spells/spellSystem.js").SpellSystem} spells
      * @param {import("../net/remotePlayers.js").RemotePlayerManager} remotePlayers
+     * @param {import("./health.js").HealthState} health the local player's own
+     *   health, for the one class skill that acts on the caster rather than
+     *   (or in addition to) an opponent — Tidal Ward's self-heal. Every other
+     *   effect here only ever *sends* a hit; this is the one path that
+     *   mutates local state directly, the same way `SpellSystem` itself
+     *   already reaches into `ctx.controller.velocity` for Gale Dash.
      * @param {(targetId: string, key: number, damage: number, knock: {x:number,z:number}|null, freeze: number) => void} sendHit
      */
-    constructor(spells, remotePlayers, sendHit) {
+    constructor(spells, remotePlayers, health, sendHit) {
         this.spells = spells;
         this.remotePlayers = remotePlayers;
+        this.health = health;
         this.sendHit = sendHit;
 
         /** @type {Set<string>} peers already hit by the current Sweep cast. */
@@ -58,13 +71,24 @@ export class HitDetection {
         this._ribbonTick = new Map();
         /** @type {Map<string, number>} seconds owed toward each peer's next Vortex damage tick. */
         this._vortexTick = new Map();
+        /**
+         * @type {Set<string>} peers already hit by the current class-skill
+         * cast. Only Tidal Ward's growing ring actually needs this (its hit
+         * point moves outward over several frames); the other three skills
+         * are one-shot and consume their own `*Pending` flag instead, but
+         * one instance only ever drives one kind for this player's whole
+         * session, so a single shared set is enough.
+         */
+        this._classSkillHit = new Set();
 
-        this._prevActive = { sweep: false, bloom: false, ribbon: false, crystallize: false, vortex: false };
+        this._prevActive = {
+            sweep: false, bloom: false, ribbon: false, crystallize: false, vortex: false, classSkill: false,
+        };
     }
 
     /** @param {number} dt */
     update(dt) {
-        const { sweep, bloom, ribbon, crystallize, vortex } = this.spells;
+        const { sweep, bloom, ribbon, crystallize, vortex, classSkill } = this.spells;
         const prev = this._prevActive;
 
         // Rising edges: a fresh cast starts, so per-cast bookkeeping resets.
@@ -76,12 +100,14 @@ export class HitDetection {
             this._ribbonTick.clear();
         }
         if (vortex.active && !prev.vortex) this._vortexTick.clear();
+        if (classSkill.active && !prev.classSkill) this._classSkillHit.clear();
 
         if (sweep.active) this._checkSweep(sweep);
         if (bloom.active) this._checkBloom(bloom);
         if (ribbon.active) this._checkRibbon(ribbon, dt);
         if (crystallize.active) this._checkCrystallize(crystallize);
         if (vortex.active) this._checkVortex(vortex, dt);
+        if (classSkill.active) this._checkClassSkill(classSkill);
         // Falling edge: the vortex just ended — the fling happens exactly here.
         if (prev.vortex && !vortex.active) this._flingVortex(vortex);
 
@@ -90,6 +116,7 @@ export class HitDetection {
         prev.ribbon = ribbon.active;
         prev.crystallize = crystallize.active;
         prev.vortex = vortex.active;
+        prev.classSkill = classSkill.active;
     }
 
     _players() {
@@ -194,6 +221,92 @@ export class HitDetection {
             } else {
                 this._vortexTick.set(peerId, owed);
             }
+        }
+    }
+
+    /** Dispatch to whichever of the four skills this player's class actually casts. */
+    _checkClassSkill(skill) {
+        if (skill.kind === "ward") this._checkWard(skill);
+        else if (skill.kind === "dash") this._checkDash(skill);
+        else if (skill.kind === "spike") this._checkSpike(skill);
+        else if (skill.kind === "cinder") this._checkCinder(skill);
+    }
+
+    /** Tidal Ward — a self-heal, plus knockback (no damage) as the ring passes each target. */
+    _checkWard(ward) {
+        if (ward.healPending) {
+            ward.healPending = false;
+            this.health.heal(S.combatWardHeal);
+        }
+        for (const [peerId, rp] of this._players()) {
+            if (this._classSkillHit.has(peerId)) continue;
+            const p = rp.controller.position;
+            const dx = p.x - ward.x, dz = p.z - ward.z;
+            const dist = Math.hypot(dx, dz);
+            if (dist > ward.ring) continue; // the wave hasn't reached them yet
+
+            this._classSkillHit.add(peerId);
+            const d = dist || 1;
+            this.sendHit(peerId, 6, 0, {
+                x: (dx / d) * S.combatWardKnockback,
+                z: (dz / d) * S.combatWardKnockback,
+            }, 0);
+        }
+    }
+
+    /** Gale Dash — one knockback-only hit in a circle ahead of the caster. */
+    _checkDash(dash) {
+        if (!dash.dashPending) return;
+        dash.dashPending = false;
+
+        const cx = dash.x + dash.dx * DASH_HIT_AHEAD;
+        const cz = dash.z + dash.dz * DASH_HIT_AHEAD;
+        for (const [peerId, rp] of this._players()) {
+            const p = rp.controller.position;
+            const dx = p.x - cx, dz = p.z - cz;
+            if (dx * dx + dz * dz > DASH_HIT_RADIUS * DASH_HIT_RADIUS) continue;
+
+            const d = Math.hypot(dx, dz) || 1;
+            this.sendHit(peerId, 6, 0, {
+                x: (dx / d) * S.combatDashKnockback,
+                z: (dz / d) * S.combatDashKnockback,
+            }, 0);
+        }
+    }
+
+    /** Stone Spike — one damaging hit at the target point. */
+    _checkSpike(spike) {
+        if (!spike.spikePending) return;
+        spike.spikePending = false;
+
+        for (const [peerId, rp] of this._players()) {
+            const p = rp.controller.position;
+            const dx = p.x - spike.x, dz = p.z - spike.z;
+            if (dx * dx + dz * dz > SPIKE_HIT_RADIUS * SPIKE_HIT_RADIUS) continue;
+
+            const d = Math.hypot(dx, dz) || 1;
+            this.sendHit(peerId, 6, S.combatSpikeDamage, {
+                x: (dx / d) * S.combatSpikeKnockback,
+                z: (dz / d) * S.combatSpikeKnockback,
+            }, 0);
+        }
+    }
+
+    /** Cinder Burst — one damaging hit in a ring around the caster. */
+    _checkCinder(cinder) {
+        if (!cinder.cinderPending) return;
+        cinder.cinderPending = false;
+
+        for (const [peerId, rp] of this._players()) {
+            const p = rp.controller.position;
+            const dx = p.x - cinder.x, dz = p.z - cinder.z;
+            if (dx * dx + dz * dz > CINDER_HIT_RADIUS * CINDER_HIT_RADIUS) continue;
+
+            const d = Math.hypot(dx, dz) || 1;
+            this.sendHit(peerId, 6, S.combatCinderDamage, {
+                x: (dx / d) * S.combatCinderKnockback,
+                z: (dz / d) * S.combatCinderKnockback,
+            }, 0);
         }
     }
 

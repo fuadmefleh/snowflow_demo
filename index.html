@@ -281,6 +281,7 @@
 
     .lobby-look-row {
         display: flex;
+        flex-wrap: wrap;
         justify-content: center;
         gap: 0.5em;
     }
@@ -467,6 +468,12 @@
                     <button class="lobby-variant-btn" data-variant="2" type="button">Ranger</button>
                 </div>
                 <div class="lobby-look-row" id="lobby-palette-row"></div>
+                <div class="lobby-look-row" id="lobby-sage-row">
+                    <button class="lobby-variant-btn" data-sage="0" type="button">Water Sage</button>
+                    <button class="lobby-variant-btn" data-sage="1" type="button">Air Sage</button>
+                    <button class="lobby-variant-btn" data-sage="2" type="button">Earth Sage</button>
+                    <button class="lobby-variant-btn" data-sage="3" type="button">Fire Sage</button>
+                </div>
             </div>
 
             <div class="lobby-actions" id="lobby-actions">

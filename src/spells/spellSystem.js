@@ -32,7 +32,23 @@ import { Ribbon } from "./ribbon.js";
 import { Bloom } from "./bloom.js";
 import { Crystallize } from "./crystallize.js";
 import { Vortex } from "./vortex.js";
+import { TidalWard } from "./tidalWard.js";
+import { GaleDash } from "./galeDash.js";
+import { StoneSpike } from "./stoneSpike.js";
+import { CinderBurst } from "./cinderBurst.js";
 import { aimPoint, clamp01 } from "./bending.js";
+
+/**
+ * Key 6, the class signature skill — one of these per `character/classes.js`'s
+ * `SAGE_CLASSES[*].skill`, looked up by that string rather than by array
+ * position so the two files can't silently drift out of step with each other.
+ */
+export const SKILL_CLASSES = {
+    ward: TidalWard,
+    dash: GaleDash,
+    spike: StoneSpike,
+    cinder: CinderBurst,
+};
 
 /**
  * @typedef {{
@@ -94,7 +110,15 @@ export class SpellSystem {
         this.crystallize = new Crystallize(this.ctx);
         this.vortex = new Vortex(this.ctx);
 
-        this.spells = [this.sweep, this.ribbon, this.bloom, this.crystallize, this.vortex];
+        // The one signature skill this character's class casts on key 6. Built
+        // once at construction, like the mesh/panels `character/character.js`
+        // picks from `variant` — a class can't be swapped mid-session either.
+        const SkillClass = SKILL_CLASSES[controller.sageClass?.skill] || TidalWard;
+        this.classSkill = new SkillClass(this.ctx);
+
+        this.spells = [
+            this.sweep, this.ribbon, this.bloom, this.crystallize, this.vortex, this.classSkill,
+        ];
 
         /**
          * Materials outside the spell system that shade with the spell lights.
@@ -225,7 +249,7 @@ export class SpellSystem {
      * Separated from the input poll so the console or a future rebind can cast
      * without synthesising a key event. `SNOWFLOW.spells` is the console handle.
      *
-     * @param {number} key 1..5
+     * @param {number} key 1..6
      */
     cast(key) {
         const ctx = this.ctx;
@@ -278,6 +302,29 @@ export class SpellSystem {
             this.vortex.trigger();
             rig.addTrauma(0.10);
             if (this.onCast) this.onCast(5, {});
+            return;
+        }
+
+        if (key === 6) {
+            // Computed uniformly for all four signature skills — a flat aim
+            // direction (Gale Dash's only input) and a ground target point
+            // (Stone Spike's only input) — so this dispatch, the network
+            // payload and `RemotePlayer.applySpell` never need to know which
+            // one is actually active; each skill's own `trigger()` just reads
+            // the half of this it needs and ignores the rest.
+            const fl = Math.hypot(this.aim.x, this.aim.z) || 1;
+            const ax = this.aim.x / fl, az = this.aim.z / fl;
+            const eye = rig.camera.position;
+            aimPoint(
+                _aim, ctx.terrain,
+                eye.x, eye.y, eye.z,
+                this.aim.x, this.aim.y, this.aim.z,
+                22, 13
+            );
+            const params = { ax, az, tx: _aim[0], ty: _aim[1], tz: _aim[2] };
+            this.classSkill.trigger(params);
+            rig.addTrauma(0.08);
+            if (this.onCast) this.onCast(6, params);
         }
     }
 

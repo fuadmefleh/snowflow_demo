@@ -25,6 +25,9 @@ import { S } from "../core/settings.js";
 import { CASCADE_COUNT } from "../render/shadows.js";
 import { SPELL_LIGHT_UNIFORMS } from "../spells/spellLights.js";
 import { bakeOnce, whenReady, bindMatrixArray } from "../core/gpuUtil.js";
+import { LakePatch } from "./lakePatch.js";
+import { LAKE_CENTER, LAKE_RADIUS, inLake, themeAt as biomeThemeAt } from "./biome.js";
+import { waveHeight } from "./oceanField.js";
 
 const DETAIL_RES = 1024;
 
@@ -51,6 +54,12 @@ export class Terrain {
 
         this.heightfield = new Heightfield(scene);
 
+        /**
+         * The elemental map's lake — built in `build()`, once the heightfield
+         * it floods has actually baked. `null` on every other theme.
+         * @type {LakePatch|null}
+         */
+        this.lake = null;
         /** The terrain state buffer. Feet, the surf wake and every spell write here. */
         this.deform = new DeformationField(scene);
 
@@ -105,7 +114,8 @@ export class Terrain {
                     "sssStrength", "sssRadius",
                     "fogDensity", "fogHeightFalloff", "fogStart", "aerialStrength",
                     "deformCenter", "deformSize", "deformTexel", "deformDepthScale",
-                    "ambientIntensity", "debugMode", "screenSize", "themeSand",
+                    "ambientIntensity", "debugMode", "screenSize", "themeSand", "themeLava",
+                    "themeElemental",
                     ...SPELL_LIGHT_UNIFORMS,
                 ],
                 samplers: [
@@ -206,6 +216,34 @@ export class Terrain {
             this.heightfield.minHeight - 4,
             this.heightfield.maxHeight + 6
         );
+
+        if (S.surfaceTheme === "elemental") {
+            const level = this._computeLakeLevel();
+            this.lake = new LakePatch(this.scene, this.sky, this.shadows, level);
+        }
+    }
+
+    /**
+     * A water level that floods most of the lake's footprint without simply
+     * flattening it — sampled from the real baked heights within the lake's
+     * radius rather than guessed, since the dune noise's amplitude is a
+     * tunable (`macroHeightScale`) and a hard-coded level would sit wrong
+     * the moment that changes. The dunes above it stay dry as small islands,
+     * the same way the water map's own islands break its surface.
+     */
+    _computeLakeLevel() {
+        const N = 24;
+        const samples = [];
+        for (let j = 0; j < N; j++) {
+            for (let i = 0; i < N; i++) {
+                const x = LAKE_CENTER.x + ((i + 0.5) / N - 0.5) * 2 * LAKE_RADIUS;
+                const z = LAKE_CENTER.z + ((j + 0.5) / N - 0.5) * 2 * LAKE_RADIUS;
+                if (Math.hypot(x - LAKE_CENTER.x, z - LAKE_CENTER.z) > LAKE_RADIUS) continue;
+                samples.push(this.heightfield.heightAt(x, z));
+            }
+        }
+        samples.sort((a, b) => a - b);
+        return samples[Math.floor(samples.length * 0.6)];
     }
 
     /**
@@ -228,6 +266,7 @@ export class Terrain {
                 await whenReady(this._depthMats[i], "terrainDepth" + i, [this.mesh, false]);
             }
         }
+        if (this.lake) await this.lake.warmUp();
     }
 
     /**
@@ -324,6 +363,8 @@ export class Terrain {
 
         m.setFloat("debugMode", DEBUG_MODES[S.debugView] ?? 0);
         m.setFloat("themeSand", S.surfaceTheme === "sand" ? 1 : 0);
+        m.setFloat("themeLava", S.surfaceTheme === "lava" ? 1 : 0);
+        m.setFloat("themeElemental", S.surfaceTheme === "elemental" ? 1 : 0);
         _screen.set(
             this.scene.getEngine().getRenderWidth(),
             this.scene.getEngine().getRenderHeight()
@@ -370,21 +411,53 @@ export class Terrain {
                 d.setFloat("deformDepthScale", S.deformDepth);
             }
         }
+
+        if (this.lake) this.lake.update(cameraPos, dt);
     }
 
     /** @param {number} x @param {number} z */
     heightAt(x, z) {
-        return this.heightfield.heightAt(x, z);
+        const ground = this.heightfield.heightAt(x, z);
+        if (!this.lake || !inLake(x, z)) return ground;
+        // Ankle-deep and always at least the still level — the character
+        // wades on the (nearly flat) water surface exactly the way it wades
+        // on the water map's shoal, not on whatever the real lakebed does
+        // underneath it. A dune peak that pokes up through that level is
+        // real dry ground, so it still wins.
+        const windAngle = (S.windDirection * Math.PI) / 180;
+        const wave = waveHeight(x, z, this.lake.time, windAngle, S.waveHeight, S.waveSpeed);
+        return Math.max(ground, this.lake.waterLevel + wave);
     }
 
     /** @param {number} x @param {number} z @param {Vector3} out */
     normalAt(x, z, out) {
+        if (this.lake && inLake(x, z) && this.heightfield.heightAt(x, z) < this.lake.waterLevel) {
+            // Flat and standable — the wave chop is a few centimetres and
+            // isn't worth solving a real gradient for, same call the water
+            // map's `IcePatches` makes for its own flat, standable ice.
+            out.set(0, 1, 0);
+            return out;
+        }
         return this.heightfield.normalAt(x, z, out);
     }
 
-    /** Solid ground everywhere — the land maps have no open water. */
+    /** False only inside the lake's footprint, and only where it's actually
+     *  wet — a dune peak breaking its surface is still solid ground. */
     isLand(x, z) {
-        return true;
+        if (!this.lake || !inLake(x, z)) return true;
+        return this.heightfield.heightAt(x, z) >= this.lake.waterLevel;
+    }
+
+    /**
+     * The surf-class theme at a position: the map's single theme everywhere
+     * except the elemental map, where it depends on where (x, z) actually
+     * is — see `terrain/biome.js`.
+     * @param {number} x @param {number} z
+     * @returns {"snow"|"sand"|"lava"|"water"}
+     */
+    themeAt(x, z) {
+        if (S.surfaceTheme !== "elemental") return S.surfaceTheme;
+        return biomeThemeAt(x, z);
     }
 
     dispose() {
@@ -393,5 +466,6 @@ export class Terrain {
         this.detailTex.dispose();
         this.deform.dispose();
         this.heightfield.dispose();
+        this.lake?.dispose();
     }
 }

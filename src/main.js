@@ -23,6 +23,7 @@ import { CameraRig } from "./core/camera.js";
 import { CharacterController } from "./character/controller.js";
 import { Character } from "./character/character.js";
 import { CHARACTER_VARIANTS } from "./character/variants.js";
+import { SAGE_CLASSES } from "./character/classes.js";
 import { paletteForIndex } from "./character/palette.js";
 import { SnowContact } from "./character/snowContact.js";
 import { OceanContact } from "./vfx/oceanContact.js";
@@ -53,11 +54,12 @@ const _vel = new Vector3();
  * Boot the WebGPU scene and enter a room. Safe to call more than once — see
  * `leaveToLobby()` below, which tears down everything this function creates.
  * @param {PeerRoom} room already-connected (private) or connecting (public).
- * @param {{variant: number, paletteIndex: number}} profile the lobby's look picker choice.
+ * @param {{variant: number, paletteIndex: number, sageClass: number}} profile the lobby's look/class picker choice.
  */
 async function enterGame(room, profile) {
     const myVariant = CHARACTER_VARIANTS[profile.variant] || CHARACTER_VARIANTS[0];
     const myPalette = paletteForIndex(profile.paletteIndex);
+    const mySageClass = SAGE_CLASSES[profile.sageClass] || SAGE_CLASSES[0];
     const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById("view"));
 
     /** Cleanup callbacks for everything this call registers outside its own scope-local objects. */
@@ -165,7 +167,7 @@ async function enterGame(room, profile) {
 
     await loading.phase("placing character", 0.62);
 
-    const character = new CharacterController(world);
+    const character = new CharacterController(world, mySageClass);
     character.position.set(0, 0, 0);
     character.position.y = world.heightAt(0, 0);
 
@@ -180,12 +182,11 @@ async function enterGame(room, profile) {
     const spray = new SprayField(scene, world, sky, shadows);
 
     // Feet and the surf groove write into the terrain state buffer through
-    // here — only meaningful where there is a deformable terrain buffer, so
-    // land gets `SnowContact` against that buffer. Water has no such buffer
-    // (`Ocean.deform` is a no-op stub) and instead gets `OceanContact`'s
-    // splash/bubble particles, which only need `spray` — constructed here
-    // rather than in the `!isWater` block below because it doesn't need
-    // `relayedDeform`, which is defined only inside that block.
+    // here. Land gets `SnowContact` against `world.deform` directly; water
+    // gets `OceanContact`, which does the same against `world.deform` (a real
+    // `DeformationField` there too) plus splash particles off `spray` —
+    // constructed here rather than in the `!isWater` block below because it
+    // doesn't need `relayedDeform`, which is defined only inside that block.
     let contact = isWater ? new OceanContact(character, spray) : null;
 
     // The breaking wave, its bow crest and the plume it sheds.
@@ -209,10 +210,11 @@ async function enterGame(room, profile) {
 
     // ---------------------------------------------------------- multiplayer
     // Solo-only on the water map for this pass: what a remote player's
-    // swim/dive state even means, and whether brush-relay events sent to
-    // `Ocean.deform`'s no-op stub could confuse a receiving peer, is
-    // genuinely undesigned territory — out of scope for this plan (see the
-    // design spec's "Multiplayer/networking (unrelated to this feature)"
+    // wading/surf state even means over the network, and how brush-relay
+    // events against the ocean's own `DeformationField` should reach a
+    // receiving peer, is genuinely undesigned territory — out of scope for
+    // this plan (see the design spec's "Multiplayer/networking (unrelated to
+    // this feature)"
     // note). `room` itself — the lobby's choice, already connecting/connected
     // regardless of theme — is left alone rather than disposed here, so
     // leaving the water map for a land map mid-session doesn't need to
@@ -263,7 +265,7 @@ async function enterGame(room, profile) {
         // see `combat/health.js` and `combat/hitDetection.js`.
         health = new HealthState(character, spells);
         hitDetection = new HitDetection(
-            spells, remotePlayers,
+            spells, remotePlayers, health,
             (targetId, key, damage, knock, freeze) => net.relayHit(targetId, key, damage, knock, freeze)
         );
         combatHud = new CombatHud();
