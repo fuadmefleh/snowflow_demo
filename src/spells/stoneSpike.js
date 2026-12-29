@@ -11,7 +11,19 @@
  */
 
 /** Seconds the VFX (light, spray) stay live after the instant brush/hit. */
-const LIFE = 0.35;
+const LIFE = 0.55;
+
+/**
+ * Satellite spikes around the main one, `[angle turns, outward metres, scale
+ * of the main spike's depth/berm]` — a single stamp reads as a bump; a small
+ * jagged cluster reads as an eruption.
+ */
+const SATELLITES = [
+    [0.10, 0.85, 0.55],
+    [0.32, 0.95, 0.42],
+    [0.58, 0.80, 0.50],
+    [0.81, 1.05, 0.38],
+];
 
 export class StoneSpike {
     /** @param {import("./spellSystem.js").SpellContext} ctx */
@@ -43,18 +55,37 @@ export class StoneSpike {
         this.t = 0;
         this.spikePending = true;
         this.active = true;
+        ctx.rig.addTrauma(0.20);
 
-        // One sharp stamp, not accumulated over time — the spike erupts on
-        // the frame it is cast, unlike Sweep's continuously-ploughed channel.
+        // One sharp stamp at the target, not accumulated over time — the
+        // spike erupts on the frame it is cast, unlike Sweep's continuously-
+        // ploughed channel. Depth/berm pushed to near the clamp's own ceiling
+        // (`clampBrush` caps depth at -3/3, berm at 3) for the tallest single
+        // eruption the terrain buffer can actually draw.
         ctx.deform.brush(
             this.x, this.z,
-            1.05,
-            -2.2,  // depth: strongly negative, the surface rises
-            2.4,   // berm: a heavy raised, jagged mass
-            0.7,   // compression: packed, rock-like rather than loose powder
+            1.3,
+            -2.8,  // depth: strongly negative, the surface rises
+            2.9,   // berm: a heavy raised, jagged mass
+            0.75,  // compression: packed, rock-like rather than loose powder
             0,
             0, 1.0, 1.0
         );
+
+        // A small ring of smaller satellite spikes around the main one — a
+        // single stamp reads as a bump in the snow; a jagged cluster reads
+        // as ground genuinely breaking open.
+        for (const [turn, out, scale] of SATELLITES) {
+            const a = turn * Math.PI * 2;
+            const sx = this.x + Math.cos(a) * out;
+            const sz = this.z + Math.sin(a) * out;
+            ctx.deform.brush(
+                sx, sz,
+                0.7 * scale + 0.3,
+                -2.8 * scale, 2.9 * scale, 0.7,
+                0, a, 1.0, 1.0
+            );
+        }
 
         this._burst();
     }
@@ -63,16 +94,16 @@ export class StoneSpike {
         const ctx = this.ctx;
         const sp = ctx.spray;
         if (!sp) return;
-        for (let i = 0; i < 70; i++) {
+        for (let i = 0; i < 150; i++) {
             const a = Math.random() * Math.PI * 2;
-            const out = 1.5 + Math.random() * 3.5;
+            const out = 2.0 + Math.random() * 5.0;
             const cs = Math.cos(a), sn = Math.sin(a);
-            const clod = Math.random() < 0.55 ? 1 : 0;
+            const clod = Math.random() < 0.7 ? 1 : 0;
             sp.emit(
                 this.x + cs * 0.3, this.y + 0.3, this.z + sn * 0.3,
-                cs * out, 3.0 + Math.random() * 4.0, sn * out,
-                clod ? 0.03 + Math.random() * 0.035 : 0.05 + Math.random() * 0.06,
-                clod ? 0.7 + Math.random() * 0.5 : 0.5 + Math.random() * 0.5,
+                cs * out, 4.5 + Math.random() * 5.5, sn * out,
+                clod ? 0.035 + Math.random() * 0.04 : 0.05 + Math.random() * 0.06,
+                clod ? 0.8 + Math.random() * 0.6 : 0.5 + Math.random() * 0.5,
                 clod, 1.2
             );
         }
@@ -88,8 +119,8 @@ export class StoneSpike {
         }
         const env = 1 - this.t / LIFE;
         this.ctx.lights.add(
-            this.x, this.y + 0.8, this.z,
-            8.0, 0.62, 0.48, 0.30, 9.0 * env
+            this.x, this.y + 1.0, this.z,
+            10.0, 0.65, 0.46, 0.26, 16.0 * env
         );
     }
 

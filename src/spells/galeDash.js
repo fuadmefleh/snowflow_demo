@@ -11,10 +11,12 @@
 import { clamp01 } from "./bending.js";
 
 /** Seconds the gust VFX and its one hit-check window stay live. */
-const LIFE = 0.30;
+const LIFE = 0.45;
 /** Forward velocity added to the caster, m/s — a hard kick, not a walk-off. */
-const DASH_SPEED = 11.0;
-const GUST_COUNT = 90;
+const DASH_SPEED = 16.0;
+const GUST_COUNT = 240;
+/** When the trailing second wave of the gust fires, as a fraction of `LIFE`. */
+const TRAIL_AT = 0.35;
 
 export class GaleDash {
     /** @param {import("./spellSystem.js").SpellContext} ctx */
@@ -32,6 +34,8 @@ export class GaleDash {
         /** Set true on trigger, cleared once `hitDetection.js` has applied the
          *  one-shot knockback in front of the caster. */
         this.dashPending = false;
+        /** True once the trailing second gust wave has fired for this cast. */
+        this._trailFired = false;
     }
 
     /** @param {{ax: number, az: number}} params flat aim direction */
@@ -45,6 +49,7 @@ export class GaleDash {
         this.t = 0;
         this.dashPending = true;
         this.active = true;
+        this._trailFired = false;
 
         // The kick itself, applied once, here — not something `update` needs
         // to keep doing. For a remote replica this mutates a shadow
@@ -54,25 +59,32 @@ export class GaleDash {
         ctx.controller.velocity.x += this.dx * DASH_SPEED;
         ctx.controller.velocity.z += this.dz * DASH_SPEED;
 
-        this._gust();
+        // On top of the generic key-6 trauma `SpellSystem.cast()` already
+        // applies — a dash is the most kinetic of the four skills and reads
+        // as weightless without a harder camera kick than the others get.
+        ctx.rig.addTrauma(0.24);
+
+        this._gust(1.0);
     }
 
-    _gust() {
+    /** @param {number} scale intensity multiplier — the trailing wave is softer than the launch. */
+    _gust(scale) {
         const ctx = this.ctx;
         const sp = ctx.spray;
         if (!sp) return;
         const perpX = -this.dz, perpZ = this.dx;
+        const count = Math.round(GUST_COUNT * scale);
 
-        for (let i = 0; i < GUST_COUNT; i++) {
-            const spread = (Math.random() - 0.5) * 2.2;
-            const speed = 6 + Math.random() * 7;
-            const x = this.x + this.dx * (0.4 + Math.random() * 1.2) + perpX * spread * 0.3;
-            const z = this.z + this.dz * (0.4 + Math.random() * 1.2) + perpZ * spread * 0.3;
-            const y = ctx.terrain.heightAt(x, z) + 0.3 + Math.random() * 1.4;
+        for (let i = 0; i < count; i++) {
+            const spread = (Math.random() - 0.5) * 2.6;
+            const speed = (10 + Math.random() * 10) * scale;
+            const x = this.x + this.dx * (0.4 + Math.random() * 1.8) + perpX * spread * 0.35;
+            const z = this.z + this.dz * (0.4 + Math.random() * 1.8) + perpZ * spread * 0.35;
+            const y = ctx.terrain.heightAt(x, z) + 0.3 + Math.random() * 1.8;
             sp.emit(
                 x, y, z,
-                this.dx * speed + perpX * spread, 0.8 + Math.random() * 1.6, this.dz * speed + perpZ * spread,
-                0.03 + Math.random() * 0.03, 0.4 + Math.random() * 0.35, 0, 0.7
+                this.dx * speed + perpX * spread, 1.0 + Math.random() * 2.2, this.dz * speed + perpZ * spread,
+                0.03 + Math.random() * 0.035, 0.45 + Math.random() * 0.4, 0, 0.7
             );
         }
     }
@@ -85,11 +97,18 @@ export class GaleDash {
             this.active = false;
             return;
         }
+        // A second, softer wave partway through — a single burst at t=0 reads
+        // as one puff and is gone; this stretches the gust into something
+        // that visibly keeps moving with the caster for the life of the dash.
+        if (!this._trailFired && this.t >= LIFE * TRAIL_AT) {
+            this._trailFired = true;
+            this._gust(0.45);
+        }
         const env = 1 - clamp01(this.t / LIFE);
         const ctx = this.ctx;
         ctx.lights.add(
             this.x + this.dx * 1.2, ctx.terrain.heightAt(this.x, this.z) + 1.1, this.z + this.dz * 1.2,
-            7.0, 0.75, 0.85, 0.95, 6.0 * env
+            10.0, 0.55, 0.82, 1.15, 12.0 * env
         );
     }
 

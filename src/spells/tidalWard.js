@@ -11,14 +11,16 @@
 import { PROFILE_SHEET } from "./waterBody.js";
 import { clamp01, smooth01 } from "./bending.js";
 
-/** Spine samples around the ring. */
-const COLS = 48;
+/** Spine samples around the ring — more than Sweep's arc gets, since a full
+ *  turn covers 2*PI at the same sample density and needs it to stay smooth. */
+const COLS = 56;
 /** Seconds from cast to fully faded. */
-const LIFE = 0.85;
+const LIFE = 1.1;
 /** How far the ring travels before the wave has fully dissipated, metres. */
-const RING_MAX = 3.4;
-/** Peak wave height at the ring, metres — a shallow ripple, not a wall. */
-const PEAK = 0.55;
+const RING_MAX = 5.0;
+/** Peak wave height at the ring, metres — comparable to Sweep's 2.15 m crest;
+ *  this is a wall washing outward in every direction, not a shallow ripple. */
+const PEAK = 1.8;
 
 export class TidalWard {
     /** @param {import("./spellSystem.js").SpellContext} ctx */
@@ -52,6 +54,7 @@ export class TidalWard {
         this.ring = 0.4;
         this.healPending = true;
         this.active = true;
+        ctx.rig.addTrauma(0.16);
     }
 
     /** @param {number} dt */
@@ -92,15 +95,18 @@ export class TidalWard {
 
             water.column(
                 s, c, x, y, z, height,
-                cs, 0, sn, 0.42,
-                this.ring, life01, 0.4, 1
+                cs, 0, sn, 0.62,
+                this.ring, life01, 0.58, 1
             );
         }
-        water.setParams(s, PROFILE_SHEET, 0.4, clamp01(env * 1.3), COLS);
+        // Brighter and more opaque than the base spells' 0.4-0.6 range — this
+        // has to read clearly at a glance as a defensive pulse, not blend
+        // into the snow the way a subtler wash would.
+        water.setParams(s, PROFILE_SHEET, 0.72, clamp01(env * 1.4), COLS);
 
         ctx.lights.add(
-            this.x, terrain.heightAt(this.x, this.z) + 0.6, this.z,
-            8.5, 0.50, 0.78, 1.0, 10.0 * env
+            this.x, terrain.heightAt(this.x, this.z) + 0.8, this.z,
+            11.0, 0.35, 0.85, 1.15, 18.0 * env
         );
     }
 
